@@ -66,7 +66,7 @@ if ! git merge-base --is-ancestor "$LOCAL" "$REMOTE"; then
     # The history was rewritten on 2026-11-21 to purge leaked credentials
     # (STE0217780), so every copy cloned before then lands here. It cannot be
     # pulled across; it needs a fresh clone (README: "Updating a pre-2026-11-21 copy").
-    echo "ERROR:Local $(git rev-parse --short HEAD) and origin/main $(git rev-parse --short "$REMOTE") have diverged. If this copy was cloned before 2026-11-21 the repo history was rewritten: re-clone it (see README, Updating a pre-2026-11-21 copy). Otherwise resolve by hand (git log --oneline --graph HEAD origin/main)"
+    echo "ERROR:Local $(git rev-parse --short HEAD) and origin/main $(git rev-parse --short "$REMOTE") have diverged. If this copy was cloned before 2026-11-21 the repo history was rewritten: run once, from this folder: bash scripts/migrate-rewritten-history.sh . (README, Updating a pre-2026-11-21 copy). Otherwise resolve by hand (git log --oneline --graph HEAD origin/main)"
     exit 1
 fi
 

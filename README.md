@@ -249,18 +249,31 @@ unset, and **Check for Updates** refuses to update a copy that has no `.env`.
 
 ### Updating a pre-2026-11-21 copy
 The git history was rewritten on 2026-11-21 to remove leaked credentials, so a
-copy cloned before then can't pull (Check for Updates reports "diverged").
-Re-clone it once, keeping your local data:
+copy cloned before then can't pull. Its Check for Updates reports "diverged"
+(the old update script can't cross a rewrite). Fix it once, in place, with one
+command. Point it at your copy's folder:
 
 ```bash
-mv pod-automator pod-automator.old
-git clone https://github.com/mokuma56/POD-Automator.git pod-automator
-cp -a pod-automator.old/data/. pod-automator/data/     # DB, keys, profiles
-cp pod-automator.old/.env pod-automator/ 2>/dev/null || cp pod-automator/.env.example pod-automator/.env
-# fill in .env, rebuild the image, start the dashboard, then delete pod-automator.old
+curl -fsSL https://raw.githubusercontent.com/mokuma56/POD-Automator/main/scripts/migrate-rewritten-history.sh | bash -s -- ~/path/to/pod-automator
 ```
 
-Never push from the old copy: it would put the old history back.
+The script:
+- points `origin` at this repo
+- stops without changing anything if a run is in progress, if the copy has
+  commits of its own made after the rewrite, or if `.env` is missing (it
+  creates `.env` from `.env.example` for you to fill in)
+- backs up the old history and any uncommitted edits to
+  `~/pod-automator-pre-rewrite-backup-<time>/` (keep it local; it contains the
+  old history)
+- moves the copy onto the new history, keeping `data/`, `.env`, the SCC key
+  files and the proctor guide
+- deletes the old history from the checkout so it can never be pushed back
+- runs `uv sync`, rebuilds the image and restarts the dashboard
+
+After that, Check for Updates works normally. Re-running it is harmless.
+
+Never push from an old copy that hasn't been migrated: it would put the old
+history back.
 
 ### Start Dashboard
 ```bash
