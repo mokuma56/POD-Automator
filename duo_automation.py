@@ -4296,13 +4296,41 @@ def _scc_wait(p, needle, tries=18):
     return False
 
 
+def _scc_dismiss_toasts(p) -> int:
+    """Close Cloud Control notification toasts. Returns how many were closed.
+
+    Since SCC is reached through Cloud Control (2026-10-26), its frame shows a
+    "Navigation could not be updated." toast at the top right. It sits exactly
+    over Secure Access's "Configuration management" button, so a coordinate
+    click lands on the toast and nothing happens (all PODs, 2026-11-30).
+    """
+    try:
+        return int(p.evaluate("""() => {
+            let n = 0;
+            for (const b of document.querySelectorAll('button')) {
+                const lbl = ((b.getAttribute('aria-label') || '') + ' '
+                             + (b.innerText || '')).trim().toLowerCase();
+                if (lbl === 'dismiss' && b.getClientRects().length) { b.click(); n++; }
+            }
+            return n;
+        }""") or 0)
+    except Exception as e:  # page mid-navigation: nothing to dismiss
+        print(f"  [scc] toast dismiss skipped ({type(e).__name__})")
+        return 0
+
+
 def _scc_click(p, text, exact=True):
     """Locate by visible text, then click with a REAL mouse event.
 
     SCC is React and ignores JS element.click() (documented in CLAUDE.md), so
     everything here goes through coordinates + page.mouse.click().
+
+    Before clicking, checks that the target is the TOP element at that point.
+    If something covers it (a toast), dismisses toasts and tries again; if it
+    is still covered, returns False rather than clicking the overlay and
+    reporting success.
     """
-    box = p.evaluate(f"""() => {{
+    js = f"""() => {{
         const want = {text!r}.toLowerCase();
         const els = Array.from(document.querySelectorAll(
             'button,a,[role=button],[role=tab],[role=option],[role=radio],label,div,span,li'));
@@ -4315,13 +4343,73 @@ def _scc_click(p, text, exact=True):
         if (!hit) return null;
         hit.scrollIntoView({{block:'center'}});
         const r = hit.getBoundingClientRect();
-        return {{x: r.x + r.width/2, y: r.y + r.height/2}};
-    }}""")
-    if not box:
+        const x = r.x + r.width/2, y = r.y + r.height/2;
+        const top = document.elementFromPoint(x, y);
+        const clear = !!top && (top === hit || hit.contains(top) || top.contains(hit));
+        return {{x, y, clear}};
+    }}"""
+    box = None
+    for attempt in range(2):
+        box = p.evaluate(js)
+        if not box:
+            return False
+        if box.get("clear"):
+            break
+        _scc_dismiss_toasts(p)
+        p.wait_for_timeout(1_500)
+    else:
+        print(f"  [scc] {text!r} is covered by another element — not clicking")
         return False
     p.mouse.click(box["x"], box["y"])
     p.wait_for_timeout(6_000)
     return True
+
+
+# Text only the Secure Access Configuration management page carries. The Users
+# page's help sentence now reads "go to Configuration management > Integrate
+# directories", so neither of those phrases proves which page rendered.
+_SA_CFG_MARKER = "Select how you want to connect users"
+
+
+def _scc_has_control(p, text) -> bool:
+    """Is there a visible clickable element whose OWN text is exactly `text`?
+
+    Unlike a body-text search, this does not match the phrase inside a
+    sentence (e.g. the Users page's help text).
+    """
+    try:
+        return bool(p.evaluate(f"""() => {{
+            const want = {text!r}.toLowerCase();
+            return Array.from(document.querySelectorAll(
+                'button,a,[role=button],[role=tab]')).some(e =>
+                e.getClientRects().length &&
+                (e.innerText||'').trim().toLowerCase() === want);
+        }}"""))
+    except Exception as e:
+        print(f"  [scc] control check failed ({type(e).__name__})")
+        return False
+
+
+def _sa_open_config_management(t, tries=12) -> bool:
+    """From the Users, Groups, and Endpoint Devices page, open Configuration
+    management and confirm it rendered (its own marker plus the Directories
+    card's "Integrate directories" control). False means unknown, not absent.
+    """
+    for _ in range(tries):
+        if _scc_has_control(t, "Configuration management"):
+            break
+        t.wait_for_timeout(5_000)
+    else:
+        return False
+    _scc_dismiss_toasts(t)
+    if not _scc_click(t, "Configuration management"):
+        return False
+    for _ in range(tries):
+        if (_SA_CFG_MARKER.lower() in (_scc_text(t) or "").lower()
+                and _scc_has_control(t, "Integrate directories")):
+            return True
+        t.wait_for_timeout(5_000)
+    return False
 
 
 def _scim_token_valid(token: str, log=None) -> tuple[bool, str]:
@@ -4427,15 +4515,14 @@ def sa_generate_scim_token_ui(pod_id: str, db_path: str, log=None) -> tuple[bool
         t.goto(f"https://security.cisco.com/secure-access/org/{sa_org}"
                f"/connect/users-and-groups?enterpriseId={ent}",
                wait_until="load", timeout=45_000)
-        if not _scc_wait(t, "Configuration management"):
-            return False, "Configuration management never rendered"
-        _scc_click(t, "Configuration management")
-        if not _scc_wait(t, "Integrate directories"):
-            return False, "Directories card never rendered"
+        if not _sa_open_config_management(t):
+            return False, ("Configuration management page did not open (button "
+                           "missing, covered, or the page never rendered)")
 
         # NB: "Configure" belongs to the SSO authentication card below — the
         # Directories action is "Integrate directories" itself.
-        _scc_click(t, "Integrate directories")
+        if not _scc_click(t, "Integrate directories"):
+            return False, "Integrate directories control not clickable"
         if not _scc_wait(t, "Provisioning Method", tries=12):
             return False, "provisioning wizard did not open"
 
@@ -10815,15 +10902,12 @@ def _sa_config_page(t, sa_org: str, ent: str) -> bool:
     t.goto(f"https://security.cisco.com/secure-access/org/{sa_org}"
            f"/connect/users-and-groups?enterpriseId={ent}",
            wait_until="load", timeout=45_000)
-    _scc_wait(t, "Configuration management")
-    _scc_click(t, "Configuration management")
-    _scc_wait(t, "SSO authentication")
-    # "Integrate directories" is the Directories card's own action, so it only
-    # exists once the card list is really on the page.
-    for _ in range(12):
-        t.wait_for_timeout(5_000)
-        if "Integrate directories" in (_scc_text(t) or ""):
-            return True
+    # Check for the page's own marker and the Directories card's CONTROL, not
+    # the phrase "Integrate directories" anywhere in the body: since
+    # 2026-11-30 the Users page's help text contains it, so the old check
+    # passed without the page ever opening.
+    if _sa_open_config_management(t):
+        return True
 
     # POD-4/POD-5, 2026-09-21: both timed out here (~250s) with 9 PODs
     # running the Duo card concurrently — genuine SCC slowness under load,
@@ -10831,14 +10915,7 @@ def _sa_config_page(t, sa_org: str, ent: str) -> bool:
     # another ~240s rarely helps; a fresh navigation sometimes catches a page
     # that the first load never got past its skeleton on. One retry only.
     t.reload(wait_until="load", timeout=45_000)
-    _scc_wait(t, "Configuration management")
-    _scc_click(t, "Configuration management")
-    _scc_wait(t, "SSO authentication")
-    for _ in range(12):
-        t.wait_for_timeout(5_000)
-        if "Integrate directories" in (_scc_text(t) or ""):
-            return True
-    return False
+    return _sa_open_config_management(t)
 
 
 def sa_delete_sso_config(t, sa_org: str, ent: str, name: str = "DuoSSO",

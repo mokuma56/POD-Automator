@@ -197,6 +197,19 @@ misleading messages:
 - Secure Access's SSO rows are **collapsed accordions**; the label is inert, the chevron
   opens them, and only then do "Edit" and "Test Configuration" exist.
 
+### Secure Access Configuration management (broke all PODs 2026-11-30)
+- Cloud Control's frame shows a **"Navigation could not be updated." toast** at the top
+  right, directly over the **Configuration management** button. A coordinate click hits
+  the toast and nothing happens. `_scc_click` now checks `elementFromPoint` and dismisses
+  toasts (`_scc_dismiss_toasts`) before clicking; a covered target returns False.
+- The Users page's help text reads "go to **Configuration management > Integrate
+  directories**", so a body-text search for either phrase passes on the WRONG page. Use
+  `_sa_open_config_management()`: page marker `_SA_CFG_MARKER` ("Select how you want to
+  connect users") plus an exact-text control check (`_scc_has_control`).
+- The symptom was `saml_scim_config: provisioning wizard did not open`, followed by
+  knock-on failures: `sso_saml` "duo_saml_app_ikey not set" or "no Duo-NNNNN directory",
+  and `sso_test` "SSO row 'DuoSSO' not listed".
+
 ### Duo DOM: never use `input[type=text]`
 Duo renders inputs with **no `type` attribute**, so the CSS attribute selector
 `input[type=text]` matches **zero** elements while the DOM property `.type` still
