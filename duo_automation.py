@@ -2000,6 +2000,17 @@ DUO_SESSION_SCOPED_COLUMNS = (
     "authproxy_enroll_blob", "authproxy_blob_saved_at", "authproxy_sso_cfg",
 )
 
+# Waits (seconds) between extra attempts to read the jump host's session log in
+# duo_refresh_session_scope. Tests set this to (0, 0).
+_SESSION_READ_RETRY_WAITS = (10, 20)
+
+_SESSION_UNREADABLE_MSG = (
+    "stopped before any step: could not read this session's iDAC URL from the "
+    "jump host (C:\\dcloud\\session_automation.log), so the stored Duo "
+    "credentials cannot be shown to belong to this session — they may be a "
+    "previous session's Duo org. Check WinRM on the jump host "
+    "(scripts/enable-winrm-jumphost.ps1), then re-run the card from step 0.")
+
 # What activation + passkey enrolment just produced for the NEW admin. Kept when
 # an old org's Admin API app is discarded (bootstrap), because activation is
 # one-shot and these are the only way back in.
@@ -2098,7 +2109,9 @@ def duo_refresh_session_scope(pod_id: str, db_path: str, org_num: str,
         jump host's session log is read-only and never mints — see
         read_idac_url_from_session and the warning on fetch_idac_url_from_dcloud.
 
-    Returns "unchanged" | "rotated" | "stored" | "unavailable".
+    Returns "unchanged" | "rotated" | "stored" | "unavailable" | "unreadable".
+    "unreadable" = the session log could not be read (after retries) while the
+    org holds stored Duo state; callers must stop, see _SESSION_UNREADABLE_MSG.
     """
     import sqlite3 as _sq_rs
     _log = log or (lambda m: print(f"  [duo-session] {m}"))
@@ -2116,13 +2129,50 @@ def duo_refresh_session_scope(pod_id: str, db_path: str, org_num: str,
         return "unavailable"
 
     live = read_idac_url_from_session(pod_id, log=_log)
+    # A single failed read is usually a blip: on POD-3 (2026-11-30) the read
+    # timed out and the jump host answered one second later. Retry before
+    # giving up, because giving up is costly (see below).
+    for _wait in _SESSION_READ_RETRY_WAITS:
+        if live:
+            break
+        _log(f"session log unreadable — retrying in {_wait}s")
+        time.sleep(_wait)
+        live = read_idac_url_from_session(pod_id, log=_log)
 
     # No live URL means we lost the jump host, NOT that the session rotated.
     # Wiping good credentials on a WinRM blip would turn a transient outage into
-    # a full rebuild against an org that never changed.
+    # a full rebuild against an org that never changed, so never CLEAR here.
+    #
+    # But carrying on is not safe either. Stored Duo state that cannot be tied
+    # to this session may belong to a previous session's Duo org, and the card
+    # then configures that org from start to finish: POD-3, 2026-11-30, ran its
+    # whole card against org 5001's old Duo admin after one timed-out read.
+    # So report "unreadable" when there is stored state to misuse, and the
+    # callers stop. With nothing stored there is nothing to misuse.
     if not live:
-        _log("could not read the session's iDAC URL — leaving stored Duo "
-             "credentials alone (cannot prove the session rotated)")
+        try:
+            with contextlib.closing(_sq_rs.connect(db_path)) as conn, conn:
+                conn.row_factory = _sq_rs.Row
+                cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(org_credentials)")}
+                check = [c for c in DUO_SESSION_SCOPED_COLUMNS
+                         if c in cols and c != "duo_passkey_hwm"]
+                prev = conn.execute(
+                    f"SELECT {', '.join(check)} FROM org_credentials "
+                    f"WHERE org_number=?", (org_num,)).fetchone()
+            has_state = bool(prev) and any(str(prev[c] or "").strip() for c in check)
+        except _sq_rs.Error as e:
+            _log(f"could not read stored Duo state: {e}")
+            has_state = True   # unknown: assume the risky case
+        if has_state:
+            _log("could not read the session's iDAC URL after "
+                 f"{1 + len(_SESSION_READ_RETRY_WAITS)} attempts, and org "
+                 f"{org_num} holds stored Duo credentials that cannot be tied "
+                 "to this session — stopping rather than configuring what may "
+                 "be a previous session's Duo org")
+            return "unreadable"
+        _log("could not read the session's iDAC URL — no stored Duo "
+             "credentials for this org, so nothing stale can be used")
         return "unavailable"
 
     why = ""
@@ -6074,8 +6124,9 @@ def duo_saml_full_setup(pod_id: str, db_path: str,
             _p0 = _c0.execute("SELECT scc_org FROM pods WHERE pod_id=?",
                               (pod_id,)).fetchone()
         _m0 = _re5.search(r"pseudoco-(\d+)", (_p0["scc_org"] or "") if _p0 else "")
-        if _m0:
-            duo_refresh_session_scope(pod_id, db_path, _m0.group(1), log=_log)
+        if _m0 and duo_refresh_session_scope(
+                pod_id, db_path, _m0.group(1), log=_log) == "unreadable":
+            return False, _SESSION_UNREADABLE_MSG
     except Exception as e:
         _log(f"session-scope check did not complete ({type(e).__name__}: {e}) — "
              f"continuing with stored credentials")
@@ -12000,6 +12051,11 @@ def duo_run_card(
     # session's Duo tenant and reports success. See duo_refresh_session_scope.
     try:
         _scope = duo_refresh_session_scope(pod_id, db_path, org_num, log=_log)
+        if _scope == "unreadable":
+            # Shown on the card as a red bootstrap, not a silent no-op.
+            _duo_step_set(pod_id, "bootstrap", "failed", _SESSION_UNREADABLE_MSG, db_path)
+            _log(f"✗ {_SESSION_UNREADABLE_MSG}")
+            return False, _SESSION_UNREADABLE_MSG
         if _scope == "rotated":
             with contextlib.closing(_sq.connect(db_path)) as conn, conn:
                 conn.row_factory = _sq.Row

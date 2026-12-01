@@ -104,6 +104,26 @@ def _row(db_path):
         conn.close()
 
 
+@pytest.fixture(autouse=True)
+def no_retry_waits(monkeypatch):
+    """The session-log retries wait 10s/20s in production; not in tests."""
+    monkeypatch.setattr(da, "_SESSION_READ_RETRY_WAITS", (0, 0))
+
+
+def _reads(monkeypatch, *results):
+    """Make read_idac_url_from_session return these in order; count calls."""
+    calls = []
+    seq = list(results)
+
+    def _fake(pod_id, log=None):
+        calls.append(pod_id)
+        return seq.pop(0) if seq else results[-1]
+    monkeypatch.setattr(da, "read_idac_url_from_session", _fake)
+    monkeypatch.setattr(da, "idac_duo_admin_email",
+                        lambda idac_url, log=None: STALE_DUO["duo_admin_email"])
+    return calls
+
+
 @pytest.fixture
 def fake_session(monkeypatch):
     """Control what the jump host's session log and the iDAC card appear to say.
@@ -218,7 +238,8 @@ def test_unreachable_jump_host_never_wipes_credentials(tmp_path, fake_session):
     db = _make_db(tmp_path, stored_url=OLD_URL)
     fake_session("")
 
-    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unavailable"
+    # Stored Duo state that cannot be tied to this session: the callers stop.
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unreadable"
 
     row = _row(db)
     for col, expected in STALE_DUO.items():
@@ -282,3 +303,68 @@ def test_scoped_columns_all_exist_in_the_real_schema():
         conn.close()
     missing = [c for c in da.DUO_SESSION_SCOPED_COLUMNS if c not in cols]
     assert not missing, f"not real columns: {missing}"
+
+
+# ── Unreadable session log (POD-3, 2026-11-30) ───────────────────────────────
+# One timed-out read made the card keep org 5001's stored credentials, which
+# belonged to a PREVIOUS session's Duo org, and configure that org end to end.
+# The jump host answered a second later. So: retry, and if it stays unreadable
+# while stored Duo state exists, stop instead of using it. Never clear.
+
+def test_a_blip_then_a_good_read_is_handled_normally(tmp_path, monkeypatch):
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    calls = _reads(monkeypatch, "", OLD_URL)
+
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unchanged"
+    assert len(calls) == 2
+
+
+def test_a_blip_then_a_new_session_still_clears(tmp_path, monkeypatch):
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    _reads(monkeypatch, "", "", NEW_URL)
+
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "rotated"
+    assert _row(db)["duo_ikey"] == ""
+
+
+def test_still_unreadable_after_retries_stops_and_keeps_everything(tmp_path, monkeypatch):
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    calls = _reads(monkeypatch, "")
+
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unreadable"
+    assert len(calls) == 1 + len(da._SESSION_READ_RETRY_WAITS)
+    row = _row(db)
+    for col, expected in STALE_DUO.items():
+        assert row[col] == expected
+
+
+def test_unreadable_with_nothing_stored_does_not_block(tmp_path, monkeypatch):
+    """A fresh org has no stale state to misuse, so the card may carry on."""
+    db = _make_db(tmp_path, stored_url="")
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE org_credentials SET " + ", ".join(
+        f"{c}=" + ("0" if c == "duo_passkey_hwm" else "''") for c in STALE_DUO)
+        + " WHERE org_number='518'")
+    conn.commit(); conn.close()
+    _reads(monkeypatch, "")
+
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unavailable"
+
+
+def test_duo_run_card_stops_before_any_step_when_unreadable(tmp_path, monkeypatch):
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    _reads(monkeypatch, "")
+
+    def _must_not_run(*a, **k):
+        raise AssertionError("a Duo step ran against unproven credentials")
+    monkeypatch.setattr(da, "duo_passkey_bootstrap", _must_not_run)
+
+    ok, msg = da.duo_run_card("POD-5", db, log=lambda m: None)
+
+    assert ok is False
+    assert msg == da._SESSION_UNREADABLE_MSG
+    conn = sqlite3.connect(db)
+    steps = dict(conn.execute("SELECT step_name, status FROM duo_steps").fetchall())
+    conn.close()
+    assert steps.get("bootstrap") == "failed"
+    assert all(v != "completed" for v in steps.values())

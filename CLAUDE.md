@@ -197,6 +197,15 @@ misleading messages:
 - Secure Access's SSO rows are **collapsed accordions**; the label is inert, the chevron
   opens them, and only then do "Edit" and "Test Configuration" exist.
 
+### Duo card: unreadable session log stops the card (since 2026-11-30)
+`duo_refresh_session_scope` reads the iDAC URL from the jump host to prove the stored
+Duo credentials belong to THIS session. It retries twice (10s, 20s). If the read still
+fails **and** the org holds stored Duo state, it returns `"unreadable"`; `duo_run_card` and
+`duo_saml_full_setup` then stop before any step and mark `bootstrap` red. It never clears
+on a failed read (clearing an activated admin locks it out). Why: on POD-3, one timed-out
+read made the card keep an old Duo org's credentials, and the whole run configured that
+org. The fix is WinRM on the jump host, then re-run from step 0.
+
 ### Secure Access Configuration management (broke all PODs 2026-11-30)
 - Cloud Control's frame shows a **"Navigation could not be updated." toast** at the top
   right, directly over the **Configuration management** button. A coordinate click hits
