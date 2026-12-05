@@ -865,6 +865,58 @@ def api_pods():
     conn.close()
     return jsonify(result)
 
+# ── Patch: the virtual proctor (Webex bot → proctor's Claude session) ───────────
+# The kit lives in its own repo (PROCTOR_KIT_DIR); the dashboard only preps an
+# event and hands back a claude:// link that opens a Claude desktop session there.
+PROCTOR_KIT_DIR = Path(os.environ.get("PROCTOR_KIT_DIR",
+                                      str(Path.home() / "sw_projects" / "proctor_kit")))
+
+
+def _patch_kit(*args, timeout=60):
+    """Run `webex_tickets.py <args>` in the proctor kit. Returns (ok, output)."""
+    if not (PROCTOR_KIT_DIR / "webex_tickets.py").exists():
+        return False, f"Proctor kit not found at {PROCTOR_KIT_DIR} (set PROCTOR_KIT_DIR)"
+    # Drop this process's virtualenv so `uv run` uses the kit's own project.
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")}
+    try:
+        r = subprocess.run(["uv", "run", "python3", "webex_tickets.py", *args],
+                           cwd=PROCTOR_KIT_DIR, env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"{e.__class__.__name__}: {e}"
+    out = (r.stdout + ("\n" + r.stderr if r.returncode else "")).strip()
+    return r.returncode == 0, out
+
+
+def _patch_session_link():
+    from urllib.parse import quote
+    prompt = "Start proctoring."
+    return f"claude://code/new?folder={quote(str(PROCTOR_KIT_DIR))}&q={quote(prompt)}"
+
+
+@app.route("/api/patch/status")
+def api_patch_status():
+    ok, out = _patch_kit("whoami", timeout=30)
+    conn = _db()
+    with_session = conn.execute(
+        "SELECT COUNT(*) FROM pods WHERE TRIM(COALESCE(session_id,'')) <> ''").fetchone()[0]
+    conn.close()
+    return jsonify({"ok": ok, "detail": out, "kit_dir": str(PROCTOR_KIT_DIR),
+                    "pods_with_session": with_session, "session_link": _patch_session_link()})
+
+
+@app.route("/api/patch/start", methods=["POST"])
+def api_patch_start():
+    """New event: check the bot, archive the last event's tickets, pull the latest fixes."""
+    ok, who = _patch_kit("whoami", timeout=30)
+    if not ok:
+        return jsonify({"ok": False, "error": who}), 400
+    prep_ok, prep = _patch_kit("prep", timeout=90)
+    return jsonify({"ok": prep_ok, "bot": who, "prep": prep,
+                    "session_link": _patch_session_link()}), (200 if prep_ok else 500)
+
+
 @app.route("/api/generate-lab-pdf")
 def api_generate_lab_pdf():
     """Generate and stream a Cisco-branded lab details PDF (4 cards per page)."""
@@ -11218,6 +11270,8 @@ DASHBOARD_HTML = """
      <button class="btn-start-all" id="btn-run-all" onclick="runAllPods()" style="background:#7c3aed;color:#fff;">&#9654; Run All POD Automation</button>
       <button class="btn-start-all" id="btn-full-reset" onclick="fullReset()" style="background:#7f1d1d;border-color:#ef4444;color:#fca5a5;">&#9888; Full Reset</button>
      <button class="btn-start-all" onclick="window.location.href='/api/generate-lab-pdf'" style="background:#0d4f6e;border-color:#00bceb;color:#00bceb;">&#128196; Generate Lab Details</button>
+     <button class="btn-start-all" id="btn-patch-start" onclick="startPatch()" title="Start Patch, the virtual proctor: checks the Webex bot, archives the last event's tickets, pulls the latest fixes, then opens your proctor session in Claude" style="background:#3b2a0b;border-color:#fbab18;color:#fbab18;">&#x1FA79; Start Patch</button>
+     <span id="patch-status" style="font-size:12px;color:#667788;"></span>
       <span id="scc-refresh-global-status" style="font-size:12px;color:#667788;"></span>
      <span id="docker-status" style="font-size:12px;color:#667788;"></span>
      <!-- Resource panel: fills the empty block to the right of the buttons.
@@ -16638,6 +16692,35 @@ async function connectAllVpn() {
   btn.textContent = '▶ Connect All VPN';
   setTimeout(() => status.textContent = '', 10000);
   load();
+}
+
+// Patch: the virtual proctor. Preps the event in the proctor kit, then opens a
+// Claude desktop session there (claude:// link; Claude asks to confirm the folder,
+// then press Enter on "Start proctoring.").
+async function startPatch() {
+  const btn = document.getElementById('btn-patch-start');
+  const status = document.getElementById('patch-status');
+  if (!confirm('Start Patch for a new event?\\n\\n  • Checks the Patch Webex bot\\n  • Archives tickets from the last event (not deleted)\\n  • Pulls the latest fixes\\n  • Opens your proctor session in Claude')) return;
+  btn.disabled = true;
+  status.style.color = '#667788';
+  status.textContent = 'Starting Patch...';
+  try {
+    const r = await fetch('/api/patch/start', { method: 'POST' });
+    const d = await r.json();
+    if (!d.ok) {
+      status.style.color = '#ef4444';
+      status.textContent = 'Patch not started: ' + (d.error || d.prep || 'unknown error').slice(0, 200);
+      return;
+    }
+    status.style.color = '#fbab18';
+    status.textContent = '✓ ' + (d.bot || '').split('\\n')[0] + ' — opening Claude: confirm the folder, then press Enter.';
+    window.location.href = d.session_link;
+  } catch (e) {
+    status.style.color = '#ef4444';
+    status.textContent = 'Patch not started: ' + e;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function fullReset() {
