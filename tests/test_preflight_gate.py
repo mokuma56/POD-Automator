@@ -20,6 +20,15 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dashboard as d  # noqa: E402
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_jump_host(monkeypatch):
+    """These tests are about reachability; the dashboard-favorite read is
+    WinRM to a real jump host, so stub it as present (tested separately in
+    test_dash_fav.py)."""
+    monkeypatch.setattr(d, "_dashboard_fav_check", lambda pod, log: ("ok", "stubbed"))
 
 
 def _targets_for(phases, kinds=("required", "advisory")):

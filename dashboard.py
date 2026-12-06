@@ -336,6 +336,13 @@ def _migrate():
         conn.execute("ALTER TABLE preflight_results ADD COLUMN degraded INTEGER DEFAULT 0")
     except Exception:
         pass
+    # dash_fail = why dCloud's dashboard automation (the iDAC "dashboard"
+    # favorite on the jump host's Chrome bookmarks bar) is missing; '' = fine.
+    # Kept apart from `message` so the badge can name THIS failure on its own.
+    try:
+        conn.execute("ALTER TABLE preflight_results ADD COLUMN dash_fail TEXT DEFAULT ''")
+    except Exception:
+        pass
     # SCC reset checklist table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS scc_checklist (
@@ -919,12 +926,22 @@ def api_patch_start():
 
 @app.route("/api/generate-lab-pdf")
 def api_generate_lab_pdf():
-    """Generate and stream a Cisco-branded lab details PDF (4 cards per page)."""
+    """Generate and stream a Cisco-branded lab details PDF (4 cards per page).
+
+    ?pods=POD-1,POD-3 limits the PDF to those PODs (the Generate Lab Details
+    picker sends it), so one event's cards can be printed while another
+    event's PODs share the dashboard. No parameter = every POD, as before.
+    """
     import generate_lab_cards
     from flask import Response
+    wanted = [x.strip() for x in (request.args.get("pods") or "").split(",") if x.strip()]
     conn = _db()
     pods_raw = conn.execute("SELECT * FROM pods ORDER BY pod_id").fetchall()
     conn.close()
+    if wanted:
+        pods_raw = [p for p in pods_raw if p["pod_id"] in set(wanted)]
+        if not pods_raw:
+            return jsonify({"error": "none of the selected PODs exist"}), 400
     pods = []
     for p in pods_raw:
         p = dict(p)
@@ -943,7 +960,8 @@ def api_generate_lab_pdf():
     return Response(
         pdf_bytes,
         mimetype="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=cisco_lab_details.pdf"}
+        headers={"Content-Disposition": "attachment; filename=cisco_lab_details"
+                 + (f"_{len(pods)}pods" if wanted else "") + ".pdf"}
     )
 
 @app.route("/api/pipeline/<pod_id>")
@@ -977,7 +995,8 @@ def api_pipeline_summary():
     conn.row_factory = sqlite3.Row
     try:
         pods = [dict(r) for r in conn.execute(
-            "SELECT pod_id, pod_number, pod_site, run_addons FROM pods ORDER BY pod_id")]
+            "SELECT pod_id, pod_number, pod_site, run_addons, session_id "
+            "FROM pods ORDER BY pod_id")]
         rows = conn.execute(
             "SELECT pod_id, step_name, status, result, started_at, completed_at "
             "FROM pipeline_steps").fetchall()
@@ -993,6 +1012,7 @@ def api_pipeline_summary():
     finally:
         conn.close()
 
+    _pf_all = _preflight_load_all()      # one query for every POD's dash flag
     by_pod: dict = {}
     for r in rows:
         by_pod.setdefault(r["pod_id"], {})[r["step_name"]] = dict(r)
@@ -1068,6 +1088,8 @@ def api_pipeline_summary():
             "pod_number": p.get("pod_number") or "",
             "pod_site": p.get("pod_site") or "",
             "run_addons": p.get("run_addons") or "",
+            "session_id": p.get("session_id") or "",
+            "dash_fail": (_pf_all.get(p["pod_id"]) or {}).get("dash_fail", ""),
             "steps": seq,
             "running": running,
             "done": done,
@@ -1189,7 +1211,7 @@ def _preflight_load_all() -> dict:
         conn = _db()
         try:
             rows = conn.execute(
-                "SELECT pod_id, ok, at, message, phases, degraded "
+                "SELECT pod_id, ok, at, message, phases, degraded, dash_fail "
                 "FROM preflight_results").fetchall()
         finally:
             conn.close()
@@ -1197,7 +1219,8 @@ def _preflight_load_all() -> dict:
                               "at": r["at"] or 0,
                               "message": r["message"] or "",
                               "phases": [x for x in (r["phases"] or "").split(",") if x],
-                              "degraded": bool(r["degraded"])}
+                              "degraded": bool(r["degraded"]),
+                              "dash_fail": r["dash_fail"] or ""}
                 for r in rows}
     except sqlite3.Error:
         return {}
@@ -1221,7 +1244,8 @@ def api_preflight(pod_id):
     phases = data.get("phases") or ["pipeline", "duo", "ise"]
     _d = {}
     ok, msg = _preflight_gate(pod_id, phases, detail=_d)
-    _preflight_remember(pod_id, ok, msg, phases, _d.get("degraded"))
+    _preflight_remember(pod_id, ok, msg, phases, _d.get("degraded"),
+                        _d.get("dash_fail", ""))
     return jsonify(_preflight_load(pod_id) or {"ok": bool(ok), "at": time.time(),
                                                "message": msg, "phases": phases})
 
@@ -2538,6 +2562,124 @@ def _preflight_probe(pod_id, targets):
         return {}, f"{type(e).__name__}: {e}"[:140]
 
 
+# ── dCloud dashboard automation (the iDAC "dashboard" favorite) ──────────────
+#
+# When a session boots, dCloud's C:\Scripts\master.py on the jump host asks
+# iDAC for the session's auto-login URL, logs it to session_automation.log and
+# copies it onto Chrome's bookmarks bar as "dashboard". Students reach every
+# cloud console through that favorite, so a POD without it is useless for the
+# lab — while every host still answers, which is why the reachability gate
+# passed on every POD on 2026-12-06 with the favorite missing fleet-wide
+# (master.py: "Request landed in error state" on all 5 iDAC attempts).
+#
+# Blocks a run (overridable, like the reachability gate). A check that could
+# not RUN does not block: "could not read the jump host" is not "the favorite
+# is missing". POD-45 is exempt — it does not use this automation.
+DASHBOARD_FAV_EXEMPT = {x.strip() for x in os.environ.get(
+    "DASHBOARD_FAV_EXEMPT_PODS", "POD-45").split(",") if x.strip()}
+# pod_id -> session_id last confirmed to have the favorite. A favorite does not
+# disappear mid-session, so a confirmed pass is not re-read over WinRM (~30s);
+# a new session id (a reset) forces a fresh read.
+_DASH_FAV_OK = {}
+
+_DASH_FAV_PS = r"""
+$bm = @()
+Get-ChildItem C:\Users -Directory -EA SilentlyContinue | ForEach-Object {
+  Get-ChildItem "$($_.FullName)\AppData\Local\Google\Chrome\User Data" -Filter Bookmarks -Recurse -Depth 2 -EA SilentlyContinue
+} | ForEach-Object {
+  try {
+    $j = Get-Content $_.FullName -Raw | ConvertFrom-Json
+    foreach ($c in @($j.roots.bookmark_bar.children)) {
+      if ($c) { $bm += @{ name = [string]$c.name; idac = ([string]$c.url -like 'https://idac.cat-dcloud.com*') } }
+    }
+  } catch {}
+}
+$p = 'C:\dcloud\session_automation.log'
+$log = ''; $idac = $false; $err = ''
+if (Test-Path $p) {
+  $log = Get-Content $p -Raw
+  $idac = $log -match 'https://idac\.cat-dcloud\.com'
+  $e = @(Select-String -Path $p -Pattern 'IDACRequestStateError|ERROR ' | Select-Object -Last 1)
+  if ($e.Count) { $err = $e[0].Line }
+}
+@{ bookmarks = @($bm); log_exists = (Test-Path $p); log_has_idac = $idac; error = $err } | ConvertTo-Json -Compress -Depth 4
+"""
+
+
+def _dash_fav_classify(data):
+    """Turn the jump host's report into '' (favorite present) or a reason.
+
+    Pure, so the wording of each failure is pinned by a test.
+    """
+    bms = data.get("bookmarks") or []
+    if isinstance(bms, dict):          # PowerShell 5 collapses 1-item arrays
+        bms = [bms]
+    if any((b.get("name") or "").strip().lower() == "dashboard" or b.get("idac")
+           for b in bms if isinstance(b, dict)):
+        return ""
+    err = (data.get("error") or "").strip()
+    # Keep only the message part of a log line; never echo a URL.
+    err = re.sub(r"https?://\S+", "<url>", err)
+    err = err.split(" ERROR ", 1)[-1].strip()[:160]
+    if not data.get("log_exists"):
+        why = "dCloud's session_automation.log is missing — the session automation never ran"
+    elif not data.get("log_has_idac"):
+        why = ("dCloud's iDAC request failed, so no dashboard URL was ever created"
+               + (f" ({err})" if err else ""))
+    else:
+        why = ("the iDAC URL is in session_automation.log but was never copied "
+               "to Chrome's bookmarks bar")
+    return ("DASHBOARD AUTOMATION FAILED — no 'dashboard' favorite on the jump "
+            f"host's Chrome bookmarks bar: {why}. Ask dCloud to re-run the "
+            "dashboard automation for this session, then re-check.")
+
+
+def _dashboard_fav_check(pod_id, log_fn):
+    """Returns (state, reason): state is 'ok', 'failed', 'exempt' or 'unknown'."""
+    if pod_id in DASHBOARD_FAV_EXEMPT:
+        return "exempt", "exempt — this POD does not use the dCloud dashboard automation"
+    try:
+        conn = _db()
+        try:
+            row = conn.execute("SELECT session_id FROM pods WHERE pod_id=?",
+                               (pod_id,)).fetchone()
+        finally:
+            conn.close()
+        session = (row["session_id"] if row else "") or ""
+    except sqlite3.Error:
+        session = ""
+    if session and _DASH_FAV_OK.get(pod_id) == session:
+        return "ok", "dashboard favorite present (confirmed earlier this session)"
+    import json as _json
+    import duo_automation as _da
+    sess = None
+    try:
+        sess = _da._winrm_connect_jump(pod_id)
+        r = sess.run_ps(_DASH_FAV_PS, op_timeout=40, read_timeout=50)
+        out = (r.std_out or b"").decode("utf-8", errors="replace")
+        line = [l for l in out.splitlines() if l.strip().startswith("{")]
+        if getattr(r, "status_code", 1) != 0 or not line:
+            err = (r.std_err or b"").decode("utf-8", errors="replace").strip()
+            return "unknown", f"could not read the jump host ({err[:100] or 'no output'})"
+        data = _json.loads(line[-1])
+    except Exception as e:   # WinRM/proxy failures take many shapes; logged below
+        log_fn(f"dashboard favorite check could not run: {type(e).__name__}: {str(e)[:100]}")
+        return "unknown", f"could not read the jump host ({type(e).__name__})"
+    finally:
+        try:
+            if sess:
+                sess.close()
+        except Exception as e:
+            log_fn(f"jump host session close failed: {type(e).__name__}")
+    reason = _dash_fav_classify(data)
+    if reason:
+        _DASH_FAV_OK.pop(pod_id, None)
+        return "failed", reason
+    if session:
+        _DASH_FAV_OK[pod_id] = session
+    return "ok", "dashboard favorite present"
+
+
 def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
                     detail=None):
     """Block a run whose phase-required hosts are unreachable.
@@ -2587,22 +2729,50 @@ def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
         _l(f"advisory hosts unreachable (the run will degrade, not stop): "
            f"{_fmt(down_adv)}")
 
-    if down_req and not allow_override:
-        _l(f"BLOCKED — {len(down_req)} required host(s) unreachable for phases "
-           f"{wanted}: {_fmt(down_req)}")
-        return False, (f"lab not ready for {'+'.join(wanted)}: {_fmt(down_req)}. "
-                       f"The VPN tunnel is up, but these hosts are not answering "
-                       f"— check the dCloud session has finished booting, then "
-                       f"re-run."
-                       + (f" (also unreachable, but not blocking: "
-                          f"{_fmt(down_adv)})" if down_adv else ""))
-    if down_req and allow_override:
-        _l(f"OVERRIDDEN — proceeding with {len(down_req)} required host(s) "
-           f"unreachable: {_fmt(down_req)}")
-        return True, (f"started with the pre-check overridden — unreachable: "
-                      f"{_fmt(down_req)}")
+    # dCloud dashboard automation. Skipped when the jump host is already known
+    # to be down: that is reported (and blocks) above, and a WinRM attempt
+    # would only add a 30s timeout to say the same thing.
+    dash_fail, dash_note = "", ""
+    if not results.get("jump host"):
+        _st, _why = _dashboard_fav_check(pod_id, _l)
+        if _st == "failed":
+            dash_fail = _why
+            _l(_why)
+        elif _st == "unknown":
+            dash_note = f"dashboard favorite NOT checked: {_why}"
+            _l(dash_note + " — not blocking on a check that did not happen")
+        else:
+            _l(_why)
+    if detail is not None:
+        detail["dash_fail"] = dash_fail
+        if dash_fail or dash_note:
+            detail["degraded"] = True
+
+    if (down_req or dash_fail) and not allow_override:
+        if down_req:
+            _l(f"BLOCKED — {len(down_req)} required host(s) unreachable for phases "
+               f"{wanted}: {_fmt(down_req)}")
+        parts = []
+        if dash_fail:
+            parts.append(dash_fail)
+        if down_req:
+            parts.append(f"lab not ready for {'+'.join(wanted)}: {_fmt(down_req)}. "
+                         f"The VPN tunnel is up, but these hosts are not answering "
+                         f"— check the dCloud session has finished booting, then "
+                         f"re-run.")
+        if down_adv:
+            parts.append(f"(also unreachable, but not blocking: {_fmt(down_adv)})")
+        return False, " ".join(parts)
+    if (down_req or dash_fail) and allow_override:
+        what = "; ".join(x for x in (
+            f"unreachable: {_fmt(down_req)}" if down_req else "",
+            "dashboard automation FAILED" if dash_fail else "") if x)
+        _l(f"OVERRIDDEN — proceeding anyway ({what})")
+        return True, f"started with the pre-check overridden — {what}"
 
     msg = f"{len(results) - len(down_adv)} of {len(results)} host(s) reachable"
+    if dash_note:
+        msg += f"; {dash_note}"
     if down_adv:
         _l(f"required hosts reachable for {wanted}; {_fmt(down_adv)} not answering")
         return True, msg + f" (not blocking: {_fmt(down_adv)})"
@@ -2610,7 +2780,7 @@ def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
     return True, msg
 
 
-def _preflight_remember(pod_id, ok, msg, phases, degraded=False):
+def _preflight_remember(pod_id, ok, msg, phases, degraded=False, dash_fail=""):
     """Record a gate result so the badge shows real runs, not only UI checks.
 
     Never raises: a failure to record the outcome of a check must not fail the
@@ -2621,12 +2791,13 @@ def _preflight_remember(pod_id, ok, msg, phases, degraded=False):
         try:
             conn.execute(
                 "INSERT INTO preflight_results "
-                "(pod_id, ok, at, message, phases, degraded) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(pod_id) DO UPDATE SET "
+                "(pod_id, ok, at, message, phases, degraded, dash_fail) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(pod_id) DO UPDATE SET "
                 "ok=excluded.ok, at=excluded.at, message=excluded.message, "
-                "phases=excluded.phases, degraded=excluded.degraded",
-                (pod_id, 1 if ok else 0, time.time(), str(msg)[:400],
-                 ",".join(phases), 1 if degraded else 0))
+                "phases=excluded.phases, degraded=excluded.degraded, "
+                "dash_fail=excluded.dash_fail",
+                (pod_id, 1 if ok else 0, time.time(), str(msg)[:600],
+                 ",".join(phases), 1 if degraded else 0, str(dash_fail or "")[:400]))
             conn.commit()
         finally:
             conn.close()
@@ -3342,7 +3513,7 @@ def api_duo_run(pod_id):
         _pf_d = {}
         _pf_ok, _pf_msg = _preflight_gate(pod_id, ["duo"], detail=_pf_d)
         _preflight_remember(pod_id, _pf_ok, _pf_msg, ["duo"],
-                            _pf_d.get("degraded"))
+                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
         # (skip_preflight is handled by the enclosing `if`, which bypasses the
         #  gate entirely rather than overriding it.)
         if not _pf_ok:
@@ -3530,7 +3701,7 @@ def api_ise_run(pod_id):
         _pf_d = {}
         _pf_ok, _pf_msg = _preflight_gate(pod_id, ["ise"], detail=_pf_d)
         _preflight_remember(pod_id, _pf_ok, _pf_msg, ["ise"],
-                            _pf_d.get("degraded"))
+                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
         # (skip_preflight is handled by the enclosing `if`, which bypasses the
         #  gate entirely rather than overriding it.)
         if not _pf_ok:
@@ -10164,6 +10335,16 @@ def run_pod(pod_id):
     p = next((p for p in pods if p["pod_id"] == pod_id), None)
     if not p:
         return jsonify({"status": "error", "message": f"POD {pod_id} not found in DB"})
+    # Pipeline-only runs used to skip the pre-check entirely; gate them like
+    # run-pod-full so a POD without its dashboard automation is not started.
+    if not request.args.get("skip_preflight"):
+        _pf_d = {}
+        _pf_ok, _pf_msg = _preflight_gate(pod_id, ["pipeline"], detail=_pf_d)
+        _preflight_remember(pod_id, _pf_ok, _pf_msg, ["pipeline"],
+                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+        if not _pf_ok:
+            return jsonify({"status": "error", "preflight": "blocked",
+                            "message": _pf_msg}), 409
     compose = generate_compose(p)
     tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False)
     tmp.write(compose)
@@ -10492,7 +10673,7 @@ def _run_full_automation(pod_id: str, addons: list, skip_preflight: bool = False
     _pf_ok, _pf_msg = _preflight_gate(pod_id, _phases, _log,
                                       allow_override=skip_preflight,
                                       detail=_pf_d)
-    _preflight_remember(pod_id, _pf_ok, _pf_msg, _phases, _pf_d.get("degraded"))
+    _preflight_remember(pod_id, _pf_ok, _pf_msg, _phases, _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
     if not _pf_ok:
         # Should not normally be reached: the endpoint gates first so the
         # operator gets a 409 they can act on, rather than a POST that reports
@@ -10614,7 +10795,7 @@ def api_run_pod_full(pod_id):
         _pf_ok, _pf_msg = _preflight_gate(pod_id, ["pipeline"] + addons,
                                           detail=_pf_d)
         _preflight_remember(pod_id, _pf_ok, _pf_msg, ["pipeline"] + addons,
-                            _pf_d.get("degraded"))
+                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
         if not _pf_ok:
             return jsonify({"status": "error", "preflight": "blocked",
                             "message": _pf_msg}), 409
@@ -10637,7 +10818,25 @@ def run_all():
     pods = read_db(status_filter=("pending", "available", "running", "in_progress", ""))
     if not pods:
         return jsonify({"status": "error", "message": "No PODs found in DB"})
-    results = []
+    # Pre-check every POD first (in parallel — each can take ~30s over WinRM)
+    # and start only the ones that pass; this endpoint used to start them all
+    # unchecked. ?skip_preflight=1 starts everything, as before.
+    blocked = []
+    if not request.args.get("skip_preflight"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _chk(pod):
+            _d = {}
+            ok, msg = _preflight_gate(pod["pod_id"], ["pipeline"], detail=_d)
+            _preflight_remember(pod["pod_id"], ok, msg, ["pipeline"],
+                                _d.get("degraded"), _d.get("dash_fail", ""))
+            return pod, ok, msg, _d.get("dash_fail", "")
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            checked = list(ex.map(_chk, pods))
+        blocked = [(p["pod_id"], df) for p, ok, msg, df in checked if not ok]
+        pods = [p for p, ok, msg, df in checked if ok]
+    results = [f"{pid} BLOCKED by pre-check"
+               + (" (dashboard automation FAILED)" if df else "") for pid, df in blocked]
     for p in pods:
         pod_id = p["pod_id"]
         compose = generate_compose(p)
@@ -10655,7 +10854,8 @@ def run_all():
                 results.append(f"{pod_id} error: {(r.stderr or r.stdout)[:100]}")
         finally:
             os.unlink(tmp.name)
-    return jsonify({"status": "ok", "message": "; ".join(results) if results else "No PODs processed"})
+    return jsonify({"status": "ok", "blocked": [b[0] for b in blocked],
+                    "message": "; ".join(results) if results else "No PODs processed"})
 
 @app.route("/api/vpn/disconnect/<pod_id>", methods=["POST"])
 def api_vpn_disconnect(pod_id):
@@ -11269,7 +11469,7 @@ DASHBOARD_HTML = """
      </select>
      <button class="btn-start-all" id="btn-run-all" onclick="runAllPods()" style="background:#7c3aed;color:#fff;">&#9654; Run All POD Automation</button>
       <button class="btn-start-all" id="btn-full-reset" onclick="fullReset()" style="background:#7f1d1d;border-color:#ef4444;color:#fca5a5;">&#9888; Full Reset</button>
-     <button class="btn-start-all" onclick="window.location.href='/api/generate-lab-pdf'" style="background:#0d4f6e;border-color:#00bceb;color:#00bceb;">&#128196; Generate Lab Details</button>
+     <button class="btn-start-all" onclick="openLabPdfPicker()" title="Choose which PODs get lab detail cards" style="background:#0d4f6e;border-color:#00bceb;color:#00bceb;">&#128196; Generate Lab Details</button>
      <button class="btn-start-all" id="btn-patch-start" onclick="startPatch()" title="Start Patch, the virtual proctor: checks the Webex bot, archives the last event's tickets, pulls the latest fixes, then opens your proctor session in Claude" style="background:#3b2a0b;border-color:#fbab18;color:#fbab18;">&#x1FA79; Start Patch</button>
      <span id="patch-status" style="font-size:12px;color:#667788;"></span>
       <span id="scc-refresh-global-status" style="font-size:12px;color:#667788;"></span>
@@ -11505,6 +11705,21 @@ DASHBOARD_HTML = """
 </div>
 
 <!-- ── KB Token Setup Modal ────────────────────────────────────────────────── -->
+<div id="labpdf-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.80);z-index:10000;align-items:center;justify-content:center;">
+  <div style="background:#0d1e30;border:1px solid #00bceb;border-radius:10px;padding:22px;width:min(560px,94vw);max-height:86vh;display:flex;flex-direction:column;gap:10px;">
+    <div style="font-size:15px;font-weight:700;color:#00bceb;">&#128196; Generate Lab Details</div>
+    <div style="font-size:12px;color:#8899aa;">Tick the PODs to print cards for. Untick any to exclude them.</div>
+    <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
+      <label style="color:#e0e6ed;cursor:pointer;"><input type="checkbox" id="labpdf-all" checked onchange="labPdfToggleAll(this.checked)"> All PODs</label>
+      <span id="labpdf-count" style="margin-left:auto;color:#8899aa;"></span>
+    </div>
+    <div id="labpdf-list" style="overflow-y:auto;border:1px solid #2a3a4a;border-radius:6px;padding:6px 10px;display:grid;grid-template-columns:1fr 1fr;gap:2px 14px;font-size:12px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn-start-all" onclick="closeLabPdfPicker()" style="background:#1a2332;border-color:#445566;color:#8899aa;">Cancel</button>
+      <button class="btn-start-all" id="labpdf-go" onclick="generateLabPdf()" style="background:#0d4f6e;border-color:#00bceb;color:#00bceb;">Generate PDF</button>
+    </div>
+  </div>
+</div>
 <div id="kb-token-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:10200;align-items:center;justify-content:center;">
   <div style="background:#161b22;border:1px solid #30363d;border-radius:10px;padding:28px 28px 24px;width:min(480px,92vw);">
     <div style="font-size:15px;font-weight:700;color:#00bceb;margin-bottom:6px;">&#128273; Shared KB Token Required</div>
@@ -11627,6 +11842,52 @@ async function submitAddPod() {
   apUpdateVpnHint();
   document.getElementById('add-pod-form').style.display = 'none';
   load();
+}
+
+// ── Generate Lab Details picker ──────────────────────────────────────────────
+// Every POD starts ticked (= the old print-everything behaviour); untick to
+// exclude, or clear "All PODs" and tick one event's set.
+function _labPdfLabel(p) {
+  const num = p.pod_number ? 'POD-' + p.pod_number + (p.pod_site ? ' ' + p.pod_site : '') : p.pod_id;
+  return num + (p.pod_number ? ' (ID:' + p.pod_id.replace('POD-', '') + ')' : '')
+       + (p.session_id ? ' · ' + p.session_id : '')
+       + (p.assigned_to ? ' · ' + p.assigned_to : '');
+}
+function openLabPdfPicker() {
+  const pods = sortPods(window._lastPods || []);
+  const list = document.getElementById('labpdf-list');
+  list.innerHTML = pods.map(p =>
+      '<label style="color:#e0e6ed;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
+    + '<input type="checkbox" class="labpdf-cb" value="' + escHtml(p.pod_id) + '" checked> '
+    + escHtml(_labPdfLabel(p)) + '</label>').join('')
+    || '<span style="color:#667788;">No PODs loaded yet.</span>';
+  list.querySelectorAll('.labpdf-cb').forEach(cb => cb.addEventListener('change', labPdfCount));
+  document.getElementById('labpdf-all').checked = true;
+  labPdfCount();
+  document.getElementById('labpdf-modal').style.display = 'flex';
+}
+function closeLabPdfPicker() {
+  document.getElementById('labpdf-modal').style.display = 'none';
+}
+function labPdfToggleAll(on) {
+  document.querySelectorAll('.labpdf-cb').forEach(cb => { cb.checked = on; });
+  labPdfCount();
+}
+function labPdfCount() {
+  const all = document.querySelectorAll('.labpdf-cb');
+  const sel = document.querySelectorAll('.labpdf-cb:checked');
+  document.getElementById('labpdf-all').checked = all.length > 0 && sel.length === all.length;
+  document.getElementById('labpdf-count').textContent = sel.length + ' of ' + all.length + ' selected';
+  document.getElementById('labpdf-go').disabled = sel.length === 0;
+}
+function generateLabPdf() {
+  const all = document.querySelectorAll('.labpdf-cb');
+  const sel = Array.from(document.querySelectorAll('.labpdf-cb:checked')).map(cb => cb.value);
+  if (!sel.length) return;
+  // All ticked = no filter, so a POD added after the picker opened is not lost.
+  window.location.href = '/api/generate-lab-pdf'
+    + (sel.length === all.length ? '' : '?pods=' + encodeURIComponent(sel.join(',')));
+  closeLabPdfPicker();
 }
 
 async function load() {
@@ -11958,13 +12219,14 @@ function sumPodNum(p) {
 
 function sortSummary(list) {
   const dir = sortDir === 'desc' ? -1 : 1;
-  // 'session' is deliberately absent from this payload, so a session sort
-  // carried over from the full table falls back to POD rather than silently
-  // producing an arbitrary order.
+  // pipeline-summary now carries session_id, so a session sort (set here or
+  // carried over from the full table) orders by it, blanks last.
   const useStatus = sortField === 'status';
+  const useSession = sortField === 'session';
   return [...list].sort((a, b) => {
-    const d = useStatus ? summaryRank(a) - summaryRank(b)
-                        : sumPodNum(a) - sumPodNum(b);
+    const d = useStatus  ? summaryRank(a) - summaryRank(b)
+            : useSession ? sessionNum(a) - sessionNum(b)
+                         : sumPodNum(a) - sumPodNum(b);
     if (d !== 0) return d * dir;
     return sumPodNum(a) - sumPodNum(b);   // ties always read in POD order
   });
@@ -12089,9 +12351,21 @@ async function renderPodSummary() {
         + '<br><span style="color:#445566;font-size:10px;font-weight:400">ID:'
         + escHtml(p.pod_id.replace('POD-', '')) + '</span>'
       : escHtml(p.pod_id) + addons;
+    // Session number under the label: it is what dCloud tickets are filed
+    // against, so it has to be readable without switching to the full table.
+    const sessLine = p.session_id
+      ? '<br><span style="color:#8899aa;font-size:10px;font-weight:400"'
+        + ' title="dCloud session">Session ' + escHtml(String(p.session_id)) + '</span>'
+      : '';
+    const dashLine = p.dash_fail
+      ? '<br><span title="' + escHtml(p.dash_fail) + '" style="color:#fff;background:#c0392b;'
+        + 'display:inline-block;white-space:normal;overflow:visible;line-height:1.25;margin-top:2px;'
+        + 'font-size:9px;font-weight:700;border-radius:3px;padding:1px 3px;">'
+        + '✕ DASHBOARD AUTOMATION FAILED</span>'
+      : '';
 
     return `<div class="sum-row" onclick="showPipeline('${p.pod_id}')">`
-      + '<div class="sum-pod">' + podLabel + '</div>'
+      + '<div class="sum-pod">' + podLabel + sessLine + dashLine + '</div>'
       + '<div class="sum-dots">' + dots + '</div>'
       + '<div class="sum-step">' + escHtml(stepTxt) + '</div>'
       + '<div class="sum-pct" style="color:' + _sumPctColor(p) + '">' + pct + '%</div>'
@@ -12107,7 +12381,9 @@ async function renderPodSummary() {
     + 'color:#8899aa;text-transform:uppercase;letter-spacing:.5px;cursor:default;">'
     + '<div class="sum-pod" data-sumcol="pod" style="cursor:pointer;user-select:none"'
     + ' title="Sort by POD number">POD <span id="sum-pod-sort-icon"'
-    + ' style="opacity:' + _op('pod') + '">' + _ic('pod') + '</span></div>'
+    + ' style="opacity:' + _op('pod') + '">' + _ic('pod') + '</span>'
+    + ' · <span data-sumcol="session" title="Sort by dCloud session number">Session'
+    + ' <span style="opacity:' + _op('session') + '">' + _ic('session') + '</span></span></div>'
     + '<div class="sum-dots"></div>'
     + '<div class="sum-step" data-sumcol="status" style="cursor:pointer;user-select:none"'
     + ' title="Sort by status: done, then done-with-warnings, then running,'
@@ -12305,6 +12581,15 @@ function preflightBadge(p) {
   // a green "passed" is how POD-1 displayed a clean pre-check with three of its
   // six hosts unreachable. A degraded pass is amber and says how many are down,
   // because the run will start and then lose the steps that needed them.
+  // Dashboard automation failure gets its own unmistakable label, shown even
+  // when the run was overridden: the POD is unusable for students without it.
+  if (pf.dash_fail) {
+    return '<span class="pf-badge" data-pod="' + p.pod_id + '" title="' + escHtml(pf.dash_fail
+         + ' · checked ' + ageTxt + ' ago · Click to re-check now.') + '"'
+         + ' style="cursor:pointer;font-size:9px;font-weight:700;color:#fff;background:#c0392b;'
+         + 'border:1px solid #ff4757;border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap;">'
+         + '✕ DASHBOARD AUTOMATION FAILED</span>';
+  }
   const down = pf.degraded ? 'some hosts down' : '';
   const label = !pf.ok      ? '✕ failed'
               : pf.degraded ? '⚠ passed, degraded' + (stale ? ' · ' + ageTxt : '')
@@ -12621,7 +12906,7 @@ async function runPod(podId) {
     ? fetch('/api/run-pod-full/' + podId, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({addons, skip_preflight: !!skip}) })
-    : fetch('/api/run-pod/' + podId, { method: 'POST' });
+    : fetch('/api/run-pod/' + podId + (skip ? '?skip_preflight=1' : ''), { method: 'POST' });
 
   let r = await post(false);
   let data = await r.json();
@@ -12737,11 +13022,16 @@ async function runAllPods() {
 
   // Pipeline-only keeps the original bulk endpoint untouched.
   if (!addons.length) {
-    status.textContent = 'Starting all POD automation...';
+    status.textContent = 'Pre-checking every POD, then starting the ones that pass...';
     const r = await fetch('/api/run-all', { method: 'POST' });
     const data = await r.json();
     status.textContent = data.message || 'Done';
-    setTimeout(() => status.textContent = '', 10000);
+    if ((data.blocked || []).length) {
+      alert('Not started — pre-check FAILED on ' + data.blocked.length + ' POD(s): '
+        + data.blocked.join(', ') + '\\n\\nHover the red badge on each row for the reason. '
+        + 'Fix it (or start a POD individually to override), then re-run.');
+    }
+    setTimeout(() => status.textContent = '', 20000);
     load();
     return;
   }
@@ -12756,12 +13046,21 @@ async function runAllPods() {
 
   status.textContent = 'Starting pipeline + ' + label + ' on ' + pods.length + ' POD(s)...';
   // Fire them all; the server queues the Duo phase itself.
-  await Promise.all(pods.map(id => fetch('/api/run-pod-full/' + id, {
+  // A 409 here is a failed pre-check; it used to be dropped, so the status
+  // claimed every POD had started.
+  const res = await Promise.all(pods.map(id => fetch('/api/run-pod-full/' + id, {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({addons})
-  }).catch(() => null)));
-  status.textContent = 'Started on ' + pods.length + ' POD(s) — Duo queues 5 at a time';
-  setTimeout(() => status.textContent = '', 12000);
+  }).then(r => ({id, blocked: r.status === 409})).catch(() => ({id, blocked: false}))));
+  const blocked = res.filter(x => x.blocked).map(x => x.id);
+  status.textContent = 'Started on ' + (pods.length - blocked.length) + ' POD(s) — Duo queues 5 at a time'
+    + (blocked.length ? ' · BLOCKED by pre-check: ' + blocked.join(', ') : '');
+  if (blocked.length) {
+    alert('Not started — pre-check FAILED on ' + blocked.length + ' POD(s): '
+      + blocked.join(', ') + '\\n\\nHover the red badge on each row for the reason. '
+      + 'Fix it (or start a POD individually to override), then re-run.');
+  }
+  setTimeout(() => status.textContent = '', 20000);
   load();
 }
 
