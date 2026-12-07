@@ -8536,7 +8536,12 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                 if "url" not in cap:
                     raise RuntimeError("the Security Group Tags page never asked "
                                        "for its tag list (page did not load)")
-                return _sgt_fetch_labels(ctx, cap["url"], cap.get("auth", ""))
+                labels = _sgt_fetch_labels(ctx, cap["url"], cap.get("auth", ""))
+                # Close INSIDE the sync_playwright block: once it exits, the
+                # event loop is gone and browser.close() raises "Event loop is
+                # closed!" (the browser is already shut down by then anyway).
+                browser.close()
+                return labels
         except Exception:
             if page:
                 try:
@@ -8544,12 +8549,6 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                 except Exception as _se:
                     log_fn(f"[sgt-verify] error screenshot failed: {_se}")
             raise
-        finally:
-            if browser:
-                try:
-                    browser.close()
-                except Exception as _ce:
-                    log_fn(f"[sgt-verify] browser close: {_ce}")
 
     def _report(labels) -> tuple:
         ok, msg = _sgt_evaluate(labels)
