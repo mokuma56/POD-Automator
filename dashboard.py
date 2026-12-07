@@ -830,10 +830,18 @@ def api_pods():
             p["ise_failed"] = (any(v[0] == "failed" for v in imap.values())
                                or bool(idegraded))
             p["ise_degraded"] = len(idegraded)
+            # Why each degraded step is degraded, for the ISE dot's hover — a
+            # duplicate-SGT WARN must read as "report this", not "stepped over".
+            _ilabels = getattr(_ise_steps, "ISE_STEP_LABELS", {})
+            p["ise_degraded_detail"] = " | ".join(
+                f"{_ilabels.get(k, k)}: "
+                f"{imap[k][1].replace('[soft-fail] ', '')[:220]}"
+                for k in idegraded)
         except Exception:
             p["ise_done"], p["ise_total"] = 0, 0
             p["ise_configured"], p["ise_failed"] = "", False
             p["ise_degraded"] = 0
+            p["ise_degraded_detail"] = ""
 
         # What was requested for this POD, so the UI can judge it against that
         # rather than against every card that exists.
@@ -8406,21 +8414,60 @@ threading.Thread(target=_cdfmc_otp_watcher, daemon=True, name="cdfmc-otp-watcher
 
 # ── SGT Propagation Verify (step 5) — host-side Playwright ───────────────────
 
-# The lab pushes 16 Security Group Tags from ISE. Counts above that are
-# duplicates and fine; any count below it means propagation is partial — and
-# "more than zero" used to pass PODs 3, 12 and 14 on 2 tags (2026-10-11).
+# The lab pushes 16 Security Group Tags from ISE; healthy orgs show 16-24
+# (2026-12-07: POD-17 20, POD-22 24). Any count below 16 means propagation is
+# partial — "more than zero" used to pass PODs 3, 12 and 14 on 2 tags
+# (2026-10-11). Above 24 means the org holds DUPLICATE SGTs (POD-25 showed 27
+# on 2026-12-07): the step still passes, but as degraded with a WARN, so the
+# ISE dot goes red and the hover says to report it.
 SGT_MIN = 16
+SGT_MAX = 24
+SGT_DUP_MARK = "WARN: duplicate SGTs"
+# How long _host_sgt_verify keeps checking. ise_integrations._scc_file_ipc_sgt_verify
+# waits this long PLUS its queue tolerance — keep the two in step.
+SGT_VERIFY_WINDOW_S = 40 * 60
 
 
 def _sgt_count_ok(count: int) -> bool:
     return count >= SGT_MIN
 
 
+def _sgt_has_duplicates(count: int) -> bool:
+    return count > SGT_MAX
+
+
+def _sgt_pass_message(count: int, when: str) -> str:
+    """Result text for a passing count. Over SGT_MAX it carries a WARN, which
+    _result_contradicts_success turns into 'degraded' on the card."""
+    if _sgt_has_duplicates(count):
+        return (f"{SGT_DUP_MARK} — {count} Security Group Tags in Secure Access "
+                f"{when}, more than the expected {SGT_MIN}-{SGT_MAX}: the org has "
+                f"duplicate SGTs. Report this.")
+    return f"SGT verify passed: {count} Security Group Tags found {when}"
+
+
+def _sgt_count_from_page(body: str, row_count: int) -> int:
+    """Count from the page's 'N total' label; table rows only if there is none.
+
+    The empty table renders one 'No matches found' row, so the old row-count
+    fallback after a '0 total' reported an empty org as '1 of 16'.
+    """
+    import re as _re
+    m = _re.search(r'(\d+)\s+total', body or "", _re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    if "no matches found" in (body or "").lower():
+        return 0
+    return row_count
+
+
 def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                      skip_wait: bool = False) -> tuple:
     """Verify Security Group Tags in Secure Access after ISE→SCC propagation.
 
-    Checks every 5 min up to 20 min total (4 checks). Logs elapsed time.
+    Checks every 5 min up to 40 min total (8 checks), stopping at the first
+    passing count. 20 min was too short: on 2026-12-07 eight PODs soft-failed
+    with 0-3 tags at 20 min and had them all ~35 min later. Logs elapsed time.
     If skip_wait=True, checks immediately with no propagation wait (for recheck button).
 
     A browser is open only DURING a check (~30-60s): each check opens its own
@@ -8432,8 +8479,9 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
     import re as _re, time as _t
     from playwright.sync_api import sync_playwright
 
-    MAX_WAIT    = 20 * 60   # 20 min total
+    MAX_WAIT    = 40 * 60   # 40 min total — must equal SGT_VERIFY_WINDOW_S (tested)
     INTERVAL    = 5  * 60   # check every 5 min
+    CHECKS      = MAX_WAIT // INTERVAL
 
     def _check_once(tag: str) -> tuple:
         """One check in a fresh browser. Returns (ok, count); ok=None means the
@@ -8461,13 +8509,12 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                 if "sign-on" in page.url.lower():
                     return None, 0
                 body = page.inner_text("body")
-                m = _re.search(r'(\d+)\s+total', body, _re.IGNORECASE)
-                count = int(m.group(1)) if m else 0
-                if count == 0:
-                    try:
-                        count = page.locator("table tbody tr").count()
-                    except Exception:
-                        pass
+                try:
+                    rows = page.locator("table tbody tr").count()
+                except Exception as _re_err:
+                    log_fn(f"[sgt-verify] could not count table rows: {_re_err}")
+                    rows = 0
+                count = _sgt_count_from_page(body, rows)
                 return _sgt_count_ok(count), count
         except Exception:
             if page:
@@ -8483,6 +8530,11 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                 except Exception:
                     pass
 
+    def _dup_log(count: int) -> None:
+        if _sgt_has_duplicates(count):
+            log_fn(f"[sgt-verify] ⚠ DUPLICATE SGTs: {count} found, expected "
+                   f"{SGT_MIN}-{SGT_MAX} — marking ISE degraded; report this")
+
     _no_session = ("SCC session could not be established — check that this POD's "
                    "org has an idac_url set in Org Credentials")
     try:
@@ -8493,15 +8545,17 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
             if ok is None:
                 return False, _no_session
             if ok:
+                _dup_log(count)
                 log_fn(f"[sgt-verify] ✓ Found {count} SGTs")
-                return True, f"SGT verify passed: {count} Security Group Tags found in Secure Access"
+                return True, _sgt_pass_message(count, "in Secure Access")
             return False, (f"only {count} of {SGT_MIN} Security Group Tags in Secure Access — "
                            f"ISE→SCC propagation is incomplete")
 
-        # ── Check every 5 min up to 20 min ───────────────────────────────────
-        log_fn(f"[sgt-verify] Checking every 5 min up to 20 min (4 checks)...")
+        # ── Check every 5 min up to 40 min ───────────────────────────────────
+        log_fn(f"[sgt-verify] Checking every 5 min up to {MAX_WAIT // 60} min "
+               f"({CHECKS} checks)...")
         start = _t.time()
-        for check_num in range(1, 5):   # checks at 5, 10, 15, 20 min
+        for check_num in range(1, CHECKS + 1):   # checks at 5, 10, ... 40 min
             next_check_at = check_num * INTERVAL
             # Wait with elapsed logging every 60s — no browser open meanwhile.
             while True:
@@ -8516,21 +8570,25 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
 
             elapsed = _t.time() - start
             e_mins, e_secs = divmod(int(elapsed), 60)
-            log_fn(f"[sgt-verify] Check {check_num}/4 at {e_mins:02d}:{e_secs:02d} elapsed...")
+            log_fn(f"[sgt-verify] Check {check_num}/{CHECKS} at {e_mins:02d}:{e_secs:02d} elapsed...")
             ok, count = _check_once(f"check{check_num}")
 
             if ok is None:
                 return False, _no_session
             if ok:
+                _dup_log(count)
                 log_fn(f"[sgt-verify] ✓ Found {count} SGTs at check {check_num} ({e_mins:02d}:{e_secs:02d} elapsed)")
-                return True, f"SGT verify passed: {count} Security Group Tags found after {e_mins}m{e_secs:02d}s"
+                return True, _sgt_pass_message(count, f"after {e_mins}m{e_secs:02d}s")
 
-            log_fn(f"[sgt-verify] {count} of {SGT_MIN} SGTs so far — next check in 5 min...")
+            if check_num < CHECKS:
+                log_fn(f"[sgt-verify] {count} of {SGT_MIN} SGTs so far — next check in 5 min...")
 
-        log_fn(f"[sgt-verify] ⚠ only {count} of {SGT_MIN} SGTs after 20 min")
+        log_fn(f"[sgt-verify] ⚠ only {count} of {SGT_MIN} SGTs after {MAX_WAIT // 60} min")
         return False, (
-            f"only {count} of {SGT_MIN} Security Group Tags in Secure Access after 20 min — "
-            f"ISE→SCC propagation is incomplete (screenshot: sgt_verify_check4_{pod_id}.png)"
+            f"only {count} of {SGT_MIN} Security Group Tags in Secure Access after "
+            f"{MAX_WAIT // 60} min — ISE→SCC propagation is incomplete; they can "
+            f"still arrive later, so try Re-verify SGTs "
+            f"(screenshot: sgt_verify_check{CHECKS}_{pod_id}.png)"
         )
 
     except Exception as _e:
@@ -8558,7 +8616,8 @@ def _sgt_verify_job(_pod_id, _sa_org):
         "VALUES (?,?,?,?,?) ON CONFLICT(pod_id,step_name) DO UPDATE SET "
         "status=excluded.status, result=excluded.result, started_at=excluded.started_at",
         (_pod_id, "ise_sgt_verify", "running",
-         "SGT verify in progress — waiting up to 20 min for SGTs to propagate...",
+         f"SGT verify in progress — waiting up to {SGT_VERIFY_WINDOW_S // 60} min "
+         f"for SGTs to propagate...",
          datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"))
     )
     _dbc.commit(); _dbc.close()
@@ -12451,8 +12510,13 @@ function cardDot(configured, failed, done) {
   return '#445566';                             // never run
 }
 
-function cardTip(name, configured, failed, done, total, degraded) {
+function cardTip(name, configured, failed, done, total, degraded, detail) {
+  // Goes inside title="...": escape here, because the page's later escHtml
+  // definition (the div/textContent one) does not escape quotes.
+  const attr = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+                             .replace(/</g, '&lt;').replace(/>/g, '&gt;');
   if (configured === 'yes') return name + ' configured (' + done + '/' + total + ' steps)';
+  if (degraded && detail)   return attr(name + ' degraded (' + degraded + ' step(s)) — ' + detail);
   if (degraded)             return name + ' degraded: ' + degraded + ' step(s) stepped over after failing';
   if (failed)               return name + ' failed (' + done + '/' + total + ' steps completed)';
   if (done > 0)             return name + ' partial: ' + done + '/' + total + ' steps';
@@ -12710,7 +12774,7 @@ function renderTable(pods) {
       <td style="font-size:11px;color:#667788">${serial}</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${p.sdwan_online === 'yes' ? '#00e68a' : '#ff4757'}">&#x25cf;</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.duo_configured, p.duo_failed, p.duo_done)}" title="${cardTip('Duo', p.duo_configured, p.duo_failed, p.duo_done, p.duo_total, 0)}">&#x25cf;</td>
-      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.ise_configured, p.ise_failed, p.ise_done)}" title="${cardTip('ISE', p.ise_configured, p.ise_failed, p.ise_done, p.ise_total, p.ise_degraded)}">&#x25cf;</td>
+      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.ise_configured, p.ise_failed, p.ise_done)}" title="${cardTip('ISE', p.ise_configured, p.ise_failed, p.ise_done, p.ise_total, p.ise_degraded, p.ise_degraded_detail)}">&#x25cf;</td>
       <td style="font-size:11px;color:#667788;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${p.scc_org||''}">${p.scc_org ? '<span style="color:#02c8ff">&#x25cf;</span> ' + (p.scc_org.match(/pseudoco-(\\d+)--/) ? p.scc_org.match(/pseudoco-(\\d+)--/)[1] : p.scc_org) : '<span style="color:#667788">—</span>'}</td>
       <td>${pipeLabel}</td>
       <td style="display:flex;gap:4px;flex-wrap:wrap;">
