@@ -156,14 +156,48 @@ def test_same_url_but_new_admin_on_the_card_clears(tmp_path, fake_session):
         assert row[col] == expected
 
 
-def test_same_url_and_unreadable_card_changes_nothing(tmp_path, fake_session):
+def test_same_url_and_unreadable_card_stops_and_changes_nothing(tmp_path, fake_session):
     """Unknown is not "different": clearing an activated admin in the same
-    session is what locked two admins out on 2026-08-31."""
+    session is what locked two admins out on 2026-08-31. But unknown is not
+    "same" either — see the POD-23 test below — so the card must stop."""
     db = _make_db(tmp_path, stored_url=OLD_URL)
     fake_session(OLD_URL, card_admin="")
 
-    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unchanged"
+    assert da.duo_refresh_session_scope("POD-5", db, "518", log=lambda m: None) == "unreadable"
+    row = _row(db)
+    for col, val in STALE_DUO.items():
+        assert row[col] == val, f"{col} was changed on an unreadable card"
+
+
+def test_pod23_slow_card_retries_then_stops(tmp_path, monkeypatch):
+    """POD-23, 2026-12-07: the iDAC card timed out once, the check returned
+    "unchanged" on the matching URL, and the whole card ran against an old RTP
+    session's Duo org. Now the card is re-read, and if it stays unreadable the
+    check stops instead of trusting the stored admin."""
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    monkeypatch.setattr(da, "read_idac_url_from_session",
+                        lambda pod_id, log=None: OLD_URL)
+    reads = []
+    monkeypatch.setattr(da, "idac_duo_admin_email",
+                        lambda idac_url, log=None: reads.append(1) or "")
+    logs = []
+
+    assert da.duo_refresh_session_scope("POD-23", db, "518", log=logs.append) == "unreadable"
+    assert len(reads) == 1 + len(da._SESSION_READ_RETRY_WAITS)
+    assert any("could not read the Duo admin from the iDAC card" in m for m in logs)
     assert _row(db)["duo_admin_email"] == STALE_DUO["duo_admin_email"]
+
+
+def test_slow_card_that_answers_on_retry_still_detects_new_admin(tmp_path, monkeypatch):
+    db = _make_db(tmp_path, stored_url=OLD_URL)
+    monkeypatch.setattr(da, "read_idac_url_from_session",
+                        lambda pod_id, log=None: OLD_URL)
+    seq = ["", "x-arch-duo-sjcc9c3b9@corp.pseudoco.com"]
+    monkeypatch.setattr(da, "idac_duo_admin_email",
+                        lambda idac_url, log=None: seq.pop(0) if seq else "")
+
+    assert da.duo_refresh_session_scope("POD-23", db, "518", log=lambda m: None) == "rotated"
+    assert _row(db)["duo_admin_email"] == ""
 
 
 def test_admin_comparison_ignores_case(tmp_path, fake_session):

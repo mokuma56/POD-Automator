@@ -2005,11 +2005,14 @@ DUO_SESSION_SCOPED_COLUMNS = (
 _SESSION_READ_RETRY_WAITS = (10, 20)
 
 _SESSION_UNREADABLE_MSG = (
-    "stopped before any step: could not read this session's iDAC URL from the "
-    "jump host (C:\\dcloud\\session_automation.log), so the stored Duo "
-    "credentials cannot be shown to belong to this session — they may be a "
-    "previous session's Duo org. Check WinRM on the jump host "
-    "(scripts/enable-winrm-jumphost.ps1), then re-run the card from step 0.")
+    "stopped before any step: could not tie the stored Duo credentials to this "
+    "session — either this session's iDAC URL could not be read from the jump "
+    "host (C:\\dcloud\\session_automation.log), or the iDAC card would not load "
+    "to show which Duo admin this session has. They may be a previous session's "
+    "Duo org. If the log above says 'session log unreadable', check WinRM on the "
+    "jump host (scripts/enable-winrm-jumphost.ps1); if it says 'could not read "
+    "the Duo admin from the iDAC card', the iDAC page was slow. Then re-run the "
+    "card from step 0.")
 
 # What activation + passkey enrolment just produced for the NEW admin. Kept when
 # an old org's Admin API app is discarded (bootstrap), because activation is
@@ -2065,9 +2068,12 @@ def idac_duo_admin_email(idac_url: str, log=None) -> str:
             br = p.chromium.launch(headless=True)
             try:
                 page = br.new_page()
-                page.goto(idac_url, wait_until="load", timeout=30_000)
+                # "domcontentloaded", not "load": on 2026-12-07 one slow page
+                # resource held "load" past 30s (POD-22, POD-23) though the HTML
+                # answered in 0.2s. The poll below waits for the card itself.
+                page.goto(idac_url, wait_until="domcontentloaded", timeout=45_000)
                 email = ""
-                for _ in range(4):          # adaptive cards render after load
+                for _ in range(10):         # adaptive cards render after load
                     page.wait_for_timeout(3_000)
                     email = _idac_duo_email_from_blocks(page.evaluate(
                         """() => Array.from(document.querySelectorAll('.ac-textBlock, p, div'))
@@ -2188,7 +2194,27 @@ def duo_refresh_session_scope(pod_id: str, db_path: str, org_num: str,
         if not stored_admin:
             return "unchanged"
         live_admin = idac_duo_admin_email(live, log=_log)
-        if not live_admin or live_admin.lower() == stored_admin.lower():
+        for _wait in _SESSION_READ_RETRY_WAITS:
+            if live_admin:
+                break
+            _log(f"iDAC card unreadable — retrying in {_wait}s")
+            time.sleep(_wait)
+            live_admin = idac_duo_admin_email(live, log=_log)
+        if not live_admin:
+            # Unknown is neither "same" nor "different". Clearing on it can
+            # lock out an activated admin (2026-08-31), but carrying on is
+            # what POD-23 did on 2026-12-07: one slow iDAC load returned '',
+            # this returned "unchanged", and the whole card ran against an old
+            # RTP session's Duo org (stored admin rtpde6099, card sjcc9c3b9)
+            # while reporting 11/12 green. So stop, keep everything.
+            _log(f"could not read the Duo admin from the iDAC card after "
+                 f"{1 + len(_SESSION_READ_RETRY_WAITS)} attempts, and the "
+                 f"matching iDAC URL alone does not prove org {org_num}'s stored "
+                 f"Duo admin {stored_admin} belongs to this session — stopping "
+                 f"rather than configuring what may be a previous session's "
+                 f"Duo org")
+            return "unreadable"
+        if live_admin.lower() == stored_admin.lower():
             return "unchanged"
         why = (f"the iDAC card now lists Duo admin {live_admin}, not the stored "
                f"{stored_admin}")
@@ -2506,8 +2532,17 @@ def _pw_activate_duo_admin(idac_url: str, log=None):
         page = ctx.new_page()
 
         _log(f"navigating to iDAC: {idac_url[:80]}")
-        page.goto(idac_url, wait_until="load", timeout=30_000)
-        page.wait_for_timeout(4000)  # adaptive cards finish rendering
+        # "domcontentloaded" + wait for the Duo section, not "load": one slow
+        # page resource held "load" past 30s on POD-22 (2026-12-07) and failed
+        # bootstrap hard. Everything here is before the one-shot Activate click.
+        page.goto(idac_url, wait_until="domcontentloaded", timeout=45_000)
+        for _ in range(15):          # adaptive cards render after the HTML
+            page.wait_for_timeout(2000)
+            if page.evaluate("""() => Array.from(document.querySelectorAll('.ac-textBlock, p, div'))
+                    .some(e => e.children.length === 0 &&
+                               /^Cisco Duo$/i.test((e.textContent || '').trim()))"""):
+                break
+        page.wait_for_timeout(2000)  # let the rest of the Duo block fill in
 
         # ── Extract email + suggested password from Duo section ───────────────
         # The iDAC page renders Adaptive Cards as <div class="ac-textBlock">,
