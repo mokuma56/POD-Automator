@@ -145,6 +145,13 @@ be named `ciscosdwan.cfg` in `bootflash:` root.
   look frozen to a poller that doesn't page.
 - `kill -USR1 <dashboard pid>` dumps every thread's stack to `dashboard.log` (py-spy needs
   root on macOS).
+- **SGT verify (ISE step 6)** checks Secure Access every 5 min for up to **40 min**
+  (`SGT_VERIFY_WINDOW_S`; container waits 65 min, `SGT_IPC_DEADLINE_S`). 20 min was too
+  short: on 2026-12-07 eight PODs had 0-3 tags at 20 min and all of them ~35 min in.
+  Healthy = 16-24 tags; **more than 24 = duplicate SGTs** → passes with
+  `WARN: duplicate SGTs … Report this` → degraded (red dot, reason in the hover via
+  `ise_degraded_detail`). `Re-verify SGTs` (`/api/ise/sgt-recheck/<pod>`) checks once,
+  immediately, and rewrites the step's status.
 
 ### Duo admin UI
 - The application page is ~5,400px tall and its **Save is a submit at y≈5353**. Neither
