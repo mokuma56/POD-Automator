@@ -8425,6 +8425,64 @@ SGT_DUP_MARK = "WARN: duplicate SGTs"
 # How long _host_sgt_verify keeps checking. ise_integrations._scc_file_ipc_sgt_verify
 # waits this long PLUS its queue tolerance — keep the two in step.
 SGT_VERIFY_WINDOW_S = 40 * 60
+# Self-heal: at this check (15 min), if a must-have tag is still missing, re-run
+# ISE→SCC step 3 once. Both 2026-12-07 cases were cured by exactly that by
+# hand: POD-30 (ISE never went Active — step 3 clicked Activate on an empty
+# dropdown) and POD-25 (the SCC integration went Deactivated by itself after
+# a good run). Step 3 reads ISE's state first and re-activates either way.
+SGT_HEAL_AT_CHECK = 3
+SGT_HEAL_MARK = "self-heal"
+
+
+def _run_ise_reactivate_blocking(pod_id: str, log_fn) -> tuple:
+    """Run ise_integrations.ise_reactivate_scc (step 3 only) in the ISE image,
+    on the POD's VPN namespace, and wait. Returns (active, message)."""
+    r = subprocess.run(
+        ["docker", "inspect", f"vpn-{pod_id}", "--format", "{{.State.Status}}"],
+        capture_output=True, text=True, timeout=5)
+    if r.returncode != 0 or r.stdout.strip() != "running":
+        return False, f"VPN container vpn-{pod_id} is not running"
+    proc = subprocess.Popen([
+        "docker", "run", "--rm",
+        "--network", f"container:vpn-{pod_id}",
+        "-e", f"POD_ID={pod_id}",
+        "-e", "DB_PATH=/pipeline/host-data/pod_state.db",
+        "-e", "MERAKI_API_KEY", "-e", "LAB_PASS",
+        "-v", f"{os.path.abspath(DATA_DIR / 'data')}:/pipeline/host-data",
+        "--entrypoint", "python3",
+        "pod-automator:latest", "-u", "-c",
+        "import sys, json; sys.path.insert(0,'/pipeline'); "
+        "from ise_integrations import ise_reactivate_scc; "
+        f"ok, m = ise_reactivate_scc('{pod_id}', '/pipeline/host-data/pod_state.db', log=print); "
+        "print('HEAL_RESULT ' + json.dumps({'ok': ok, 'msg': m}))",
+    ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    result = (False, "self-heal container gave no result")
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line.startswith("HEAL_RESULT "):
+            try:
+                j = json.loads(line[len("HEAL_RESULT "):])
+                result = (bool(j.get("ok")), str(j.get("msg", "")))
+            except Exception:
+                pass
+        elif line:
+            log_fn(f"[ise] {line}")
+    proc.wait()
+    return result
+
+
+def _sgt_fail_reason(heal) -> str:
+    """Which link is down, for the final SGT-verify failure message."""
+    if heal is None:
+        return "ISE→SCC propagation is incomplete"
+    active, hmsg = heal
+    if active:
+        return ("ISE is Active and the reactivate self-heal ran at 15 min, but the "
+                "tags still did not arrive — check the SCC integration (Platform "
+                "Management → Integrations) reads Connected")
+    return (f"ISE instance is not Active in Cisco Security Cloud, so no tags can "
+            f"flow — the reactivate self-heal at 15 min did not fix it ({hmsg[:160]})")
+
 
 
 def _sgt_evaluate(labels: list) -> tuple:
@@ -8485,13 +8543,16 @@ def _sgt_fetch_labels(ctx, captured_url: str, auth: str) -> list:
 
 
 def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
-                     skip_wait: bool = False) -> tuple:
+                     skip_wait: bool = False, heal_fn=None) -> tuple:
     """Verify Production, Main and IoT SGTs reached Secure Access (ISE→SCC).
 
     Checks every 5 min up to 40 min total (8 checks), stopping at the first
     pass. 20 min was too short: on 2026-12-07 eight PODs soft-failed at
     20 min and had their tags ~35 min later. If skip_wait=True, checks once,
     immediately (the Re-verify SGTs button).
+
+    heal_fn: called once, at check SGT_HEAL_AT_CHECK, when a must-have tag is
+    still missing; it re-runs ISE→SCC step 3 and returns (active, message).
 
     A browser is open only DURING a check (~30-60s): each check opens its own
     SCC session and closes it again, so waiting PODs hold no Chromium.
@@ -8575,6 +8636,7 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                f"({CHECKS} checks) for Production, Main, IoT...")
         start = _t.time()
         msg = "no check ran"
+        heal = None
         for check_num in range(1, CHECKS + 1):   # checks at 5, 10, ... 40 min
             next_check_at = check_num * INTERVAL
             # Wait with elapsed logging every 60s — no browser open meanwhile.
@@ -8603,14 +8665,25 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
             ok, msg = _report(labels)
             if ok:
                 log_fn(f"[sgt-verify] ✓ at check {check_num} ({e_mins:02d}:{e_secs:02d} elapsed): {msg}")
-                return True, f"{msg} after {e_mins}m{e_secs:02d}s"
+                _healed = (f" ({SGT_HEAL_MARK}: ISE→SCC reactivated at 15 min)"
+                           if heal is not None else "")
+                return True, f"{msg} after {e_mins}m{e_secs:02d}s{_healed}"
             if check_num < CHECKS:
                 log_fn(f"[sgt-verify] {msg} — next check in 5 min...")
+            if heal_fn and heal is None and check_num >= SGT_HEAL_AT_CHECK and check_num < CHECKS:
+                log_fn(f"[sgt-verify] {SGT_HEAL_MARK}: must-have tags still missing at "
+                       f"{e_mins} min — re-running ISE→SCC Deactivate + Reactivate once")
+                try:
+                    heal = heal_fn()
+                except Exception as _he:
+                    heal = (False, f"self-heal error: {_he}")
+                log_fn(f"[sgt-verify] {SGT_HEAL_MARK}: "
+                       f"{'ISE Active' if heal[0] else 'ISE NOT Active'} — {heal[1][:200]}")
 
         log_fn(f"[sgt-verify] ⚠ after {MAX_WAIT // 60} min: {msg}")
         return False, (
-            f"after {MAX_WAIT // 60} min: {msg} — ISE→SCC propagation is "
-            f"incomplete; the tags can still arrive later, so try Re-verify SGTs "
+            f"after {MAX_WAIT // 60} min: {msg} — {_sgt_fail_reason(heal)}; "
+            f"the tags can still arrive later, so try Re-verify SGTs "
             f"(screenshot: sgt_verify_check{CHECKS}_{pod_id}.png)"
         )
 
@@ -8650,6 +8723,7 @@ def _sgt_verify_job(_pod_id, _sa_org):
     _ok, _msg = _host_sgt_verify(
         _pod_id, _sa_org, str(_session_path),
         lambda m: log(_pod_id, m),
+        heal_fn=lambda: _run_ise_reactivate_blocking(_pod_id, lambda m: log(_pod_id, m)),
     )
     _res = {"ok": _ok, "message": _msg}
     log(_pod_id, f"[sgt-verify] {'OK' if _res['ok'] else 'FAIL'}: {_res['message']}")

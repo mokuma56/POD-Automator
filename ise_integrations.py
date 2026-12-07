@@ -3630,6 +3630,189 @@ async def _phase_ise_cdfmc_integrate_async(pod_id: str, creds: dict, session_pat
 
 # ── Step 4: Deactivate + Reactivate ISE → SCC (bug workaround) ────────────────
 
+# ── Step 3 helpers: instance picker, help panel, status read ─────────────────
+# POD-30, 2026-12-07: step 3 reached an Inactive instance with an empty
+# "Select instance" dropdown, "selected" an option via li:has-text("ISE") —
+# Playwright's has-text is a case-insensitive substring, so any sidebar <li>
+# with those letters matches — and clicked Activate with NOTHING selected.
+# ISE stayed Inactive, no SGTs reached Secure Access, and SGT verify degraded
+# 40 min later. A rerun repeated it exactly. The dropdown is a dnx-dropdown
+# (SlimSelect): its options are div.ss-option[role=option], and the element
+# carries the instance list as JSON in data= and the chosen id in value=
+# ("null" while empty) — confirmed by a read-only probe on POD-30.
+
+SCC_INSTANCE_DD = 'dnx-dropdown[name="select_instance"]'
+
+
+def _pick_scc_instance(options: list, pod_id: str):
+    """The dropdown option this POD should activate, or None.
+
+    options = the dnx-dropdown data= list ([{"text","value"}]). Prefer this
+    POD's own instance (ISE-POD-<pod_id>-<n>, the name step 2 creates); with
+    exactly one option, that one (step 2 may have been run under another
+    naming scheme). Several and none ours → None: activating another POD's
+    instance would be worse than not activating at all.
+    """
+    opts = [o for o in (options or []) if isinstance(o, dict) and o.get("text")]
+    own = [o for o in opts if o["text"].startswith(f"ISE-POD-{pod_id}-")]
+    if own:
+        return own[-1]
+    if len(opts) == 1:
+        return opts[0]
+    return None
+
+
+async def _ise_close_help_panel(page, log) -> None:
+    """Close ISE's Interactive Help ("How can we help you?") side panel.
+
+    It opened over the App configuration form on POD-30 and sat there through
+    the dropdown and Activate clicks."""
+    try:
+        if not await page.evaluate(
+                "() => /How can we help you\\?/.test(document.body.innerText || '')"):
+            return
+        closed = await page.evaluate("""() => {
+            const vis = e => !!(e.offsetParent || e.getClientRects().length);
+            const head = Array.from(document.querySelectorAll('*')).find(e =>
+                e.childElementCount === 0 && vis(e) &&
+                (e.innerText || '').trim() === 'How can we help you?');
+            let box = head;
+            for (let i = 0; box && i < 6; i++, box = box.parentElement) {
+                const btn = Array.from(box.querySelectorAll(
+                    'button, [role="button"], [aria-label*="close" i], [class*="close" i]'))
+                    .find(b => vis(b) && !(b.innerText || '').trim().length);
+                if (btn) { btn.click(); return true; }
+            }
+            return false;
+        }""")
+        if not closed:
+            await page.keyboard.press("Escape")
+        await page.wait_for_timeout(800)
+        still = await page.evaluate(
+            "() => /How can we help you\\?/.test(document.body.innerText || '')")
+        log(f"Interactive Help panel {'still open' if still else 'closed'}")
+    except Exception as e:
+        log(f"Interactive Help close skipped: {e}")
+
+
+async def _scc_dropdown_state(page) -> dict:
+    """{'options': [...], 'value': str|None, 'label': str} of the instance dropdown."""
+    return await page.evaluate("""(sel) => {
+        const dd = document.querySelector(sel);
+        if (!dd) return {found: false, options: [], value: null, label: ''};
+        let opts = [];
+        try { opts = JSON.parse(dd.getAttribute('data') || '[]'); } catch (e) {}
+        const v = dd.getAttribute('value');
+        const lab = dd.querySelector('[role="combobox"]');
+        return {found: true, options: opts,
+                value: (v && v !== 'null') ? v : null,
+                label: lab ? (lab.innerText || '').trim() : ''};
+    }""", SCC_INSTANCE_DD)
+
+
+def _scc_instance_selected(state: dict, want: dict) -> bool:
+    """True when the dropdown shows `want` as chosen (value id, or label text)."""
+    if not want:
+        return False
+    return (state.get("value") == want.get("value")
+            or want.get("text", "\0") in (state.get("label") or ""))
+
+
+async def _ise_select_scc_instance(page, pod_id: str, log) -> tuple[bool, str]:
+    """Choose this POD's instance in 'Existing instances' and READ IT BACK.
+
+    Returns (ok, detail). ok=False means Activate must not be clicked."""
+    await _ise_close_help_panel(page, log)
+    state = {}
+    for _ in range(6):                       # options load a moment after paint
+        state = await _scc_dropdown_state(page)
+        if state.get("options"):
+            break
+        await page.wait_for_timeout(1000)
+    if not state.get("found"):
+        return False, "instance dropdown not on the page"
+    want = _pick_scc_instance(state.get("options"), pod_id)
+    names = [o.get("text") for o in state.get("options") or []]
+    if not want:
+        return False, f"no instance to choose for {pod_id} (dropdown lists {names or 'nothing'})"
+    if _scc_instance_selected(state, want):
+        log(f"Instance already selected: {want['text']!r} ✓")
+        return True, want["text"]
+
+    import re as _re
+    exact = _re.compile(rf"^\s*{_re.escape(want['text'])}\s*$")
+    for attempt in range(1, 4):
+        try:
+            combo = page.locator(f'{SCC_INSTANCE_DD} [role="combobox"]').first
+            await combo.scroll_into_view_if_needed()
+            await combo.click()
+            opt = page.locator('div.ss-option[role="option"]').filter(has_text=exact).first
+            await opt.wait_for(state="visible", timeout=5000)
+            await opt.click()
+            await page.wait_for_timeout(1000)
+        except Exception as e:
+            log(f"instance pick attempt {attempt}/3: {str(e)[:120]}")
+        state = await _scc_dropdown_state(page)
+        if _scc_instance_selected(state, want):
+            log(f"Selected instance {want['text']!r} (read back: "
+                f"value={state.get('value')!r}) ✓")
+            return True, want["text"]
+        log(f"instance pick attempt {attempt}/3 did not stick (dropdown reads "
+            f"{state.get('label')!r}) — retrying")
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+        await _ise_close_help_panel(page, log)
+    return False, f"could not select {want['text']!r} (dropdown still reads {state.get('label')!r})"
+
+
+async def _ise_scc_app_status(page) -> str | None:
+    """'Active' / 'Inactive' / 'Unresponsive' / None for Cisco Security Cloud → Configuration.
+
+    Active = a visible Deactivate control, or the Application status reads
+    Active/Connected. Inactive must be tested before Active (substring)."""
+    return await page.evaluate("""() => {
+        const vis = e => !!(e.offsetParent || e.getClientRects().length);
+        const els = Array.from(document.querySelectorAll('button, a, span'));
+        if (els.some(e => vis(e) && (e.innerText || '').trim() === 'Deactivate')) return 'Active';
+        const t = document.body.innerText || '';
+        const m = t.match(/Application status\\s*\\n?\\s*([^\\n]+)/i);
+        const s = m ? m[1] : '';
+        if (/Activation\\s+Unresponsive/i.test(s)) return 'Unresponsive';
+        if (/\\bInactive\\b/.test(s)) return 'Inactive';
+        if (/\\b(Active|Connected)\\b/.test(s)) return 'Active';
+        return null;
+    }""")
+
+
+async def _ise_open_scc_configuration(page, log) -> bool:
+    """From anywhere in ISE: Integration Catalog → Cisco Security Cloud → Configuration.
+
+    The step-3 poll reloads the page after 60s, which drops it back to the
+    catalog list (a blank spinner, then the list). Without this, polls 7-18
+    on POD-30 saw no buttons at all and could never see Active."""
+    try:
+        if not await page.locator(SCC_INSTANCE_DD).count() and \
+                "integration_catalog" not in page.url:
+            if not await _navigate_to_integration_catalog(page, log):
+                return False
+        await _ise_dismiss_modal(page)
+        await _ise_dismiss_session_info(page)
+        await page.wait_for_selector('text=Cisco Security Cloud', timeout=20000)
+        if not await page.locator('span:text-is("Configuration")').count():
+            await page.locator(':text("Cisco Security Cloud")').first.click(timeout=10000)
+            await page.wait_for_timeout(2000)
+        await page.locator('span:text-is("Configuration")').first.click(timeout=8000)
+        await page.wait_for_timeout(2500)
+        await _ise_dismiss_session_info(page)
+        await _ise_close_help_panel(page, log)
+        return True
+    except Exception as e:
+        log(f"re-open Cisco Security Cloud → Configuration failed: {str(e)[:120]}")
+        return False
+
+
 async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, session_path: str, log) -> tuple[bool, str]:
     """
     Workaround for the shared-infrastructure activation bug:
@@ -3708,11 +3891,17 @@ async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, s
             # Click Configuration tab
             log("Clicking Configuration tab")
             await _ise_dismiss_session_info(page)
-            try:
-                await page.locator('text=Configuration').first.click(timeout=8000)
-                await page.wait_for_timeout(2000)
-            except Exception:
-                pass
+            # 'text=Configuration' alone can resolve to a hidden TrustSec
+            # notice ("There are TrustSec configuration changes…") — seen on
+            # POD-30 — so try the exact tab label first.
+            for _cfg_sel in ['span:text-is("Configuration")', 'text=Configuration']:
+                try:
+                    await page.locator(_cfg_sel).first.click(timeout=8000)
+                    await page.wait_for_timeout(2000)
+                    break
+                except Exception:
+                    continue
+            await _ise_close_help_panel(page, log)
 
             # Dismiss Session Info popup, scroll to bottom, take screenshot
             await _ise_dismiss_session_info(page)
@@ -3958,89 +4147,17 @@ async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, s
             await page.screenshot(path=f"/pipeline/host-data/ise_scc_existing_selected_{pod_id}.png", full_page=True)
             log("Existing instances screenshot: ise_scc_existing_selected.png")
 
-            # ── Wait for instance dropdown to auto-populate ───────────────────
+            # ── Choose the instance, and prove it is chosen ───────────────────
             # After a live Deactivate the SPA pre-selects the just-deactivated
-            # instance (e.g. ISE-POD-POD-2-4825).  If the page was already
-            # Inactive before this run, the dropdown stays empty and we must
-            # open it and select the instance manually.
-            log("Waiting for instance dropdown to auto-populate (up to 5s)...")
-            _dropdown_populated = False
-            for _ in range(5):
-                await page.wait_for_timeout(1000)
-                _inst_val = await page.evaluate("""() => {
-                    // Look for any input/combobox that has a real value (not placeholder)
-                    const inp = document.querySelector(
-                        'input[role="combobox"], input[role="searchbox"], [class*="select"] input');
-                    if (inp && inp.value && inp.value.trim() &&
-                        inp.value !== inp.placeholder) return inp.value.trim();
-                    // Also check for a visible selected-value span (custom dropdowns)
-                    const spans = Array.from(document.querySelectorAll(
-                        '[class*="selected"] span, [class*="value"] span, [class*="select__single"]'));
-                    for (const s of spans) {
-                        const t = s.innerText && s.innerText.trim();
-                        if (t && t.toLowerCase().includes('ise')) return t;
-                    }
-                    return null;
-                }""")
-                if _inst_val:
-                    log(f"Instance dropdown auto-populated: {_inst_val!r} ✓")
-                    _dropdown_populated = True
-                    break
-
-            if not _dropdown_populated:
-                # Dropdown is empty — open it and click the ISE-POD option
-                log("Dropdown still empty — opening manually to select instance")
-                try:
-                    # Click the dropdown trigger (chevron / select container)
-                    for _dd_sel in [
-                        '[placeholder="Select instance"]',
-                        'input[role="combobox"]',
-                        '[class*="select"] [class*="control"]',
-                        '[class*="dropdown"] [class*="control"]',
-                        ':text("Select instance")',
-                    ]:
-                        try:
-                            _dd = page.locator(_dd_sel).first
-                            if await _dd.is_visible(timeout=2000):
-                                await _dd.click()
-                                log(f"Opened dropdown via {_dd_sel!r}")
-                                await page.wait_for_timeout(1500)
-                                break
-                        except Exception:
-                            continue
-                    # Click the first option containing "ISE"
-                    _opt_clicked = False
-                    for _opt_sel in [
-                        '[class*="option"]:has-text("ISE")',
-                        '[role="option"]:has-text("ISE")',
-                        'li:has-text("ISE")',
-                    ]:
-                        try:
-                            _opt = page.locator(_opt_sel).first
-                            if await _opt.is_visible(timeout=3000):
-                                await _opt.click()
-                                log(f"Selected instance option via {_opt_sel!r}")
-                                _opt_clicked = True
-                                await page.wait_for_timeout(1000)
-                                break
-                        except Exception:
-                            continue
-                    if not _opt_clicked:
-                        # JS fallback: find option with ISE text and click it
-                        _js_opt = await page.evaluate("""() => {
-                            const opts = Array.from(document.querySelectorAll(
-                                '[class*="option"], [role="option"], li'));
-                            const o = opts.find(e => e.innerText &&
-                                                     e.innerText.toUpperCase().includes('ISE'));
-                            if (o) { o.click(); return o.innerText.trim().slice(0, 60); }
-                            return null;
-                        }""")
-                        if _js_opt:
-                            log(f"JS option fallback selected: {_js_opt!r}")
-                        else:
-                            log("WARNING: could not select instance from dropdown — Activate may fail")
-                except Exception as _dd_err:
-                    log(f"WARNING: dropdown interaction error: {_dd_err}")
+            # instance; from an already-Inactive page the dropdown is empty.
+            # Either way, read the selection back — never click Activate on
+            # an empty dropdown (POD-30, 2026-12-07; see _ise_select_scc_instance).
+            _sel_ok, _sel_detail = await _ise_select_scc_instance(page, pod_id, log)
+            if not _sel_ok:
+                await page.screenshot(path=f"/pipeline/host-data/ise_scc_select_fail_{pod_id}.png", full_page=True)
+                log(f"WARNING: {_sel_detail} — NOT clicking Activate")
+                return True, (f"ISE → SCC reactivate: ISE instance pending — {_sel_detail}; "
+                              f"Activate not clicked (check ise_scc_select_fail.png)")
 
             await page.wait_for_timeout(500)
 
@@ -4118,31 +4235,36 @@ async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, s
             # Polls 7-18: reload to force a fresh status check.
             log("Polling for Active confirmation (up to 3 min)...")
             _confirmed_active = False
+            _last_status = None
             for _cpoll in range(18):   # 18 × 10s = 3 min
                 await page.wait_for_timeout(10000)
                 if _cpoll >= 6:
-                    # Only reload after the initial 60s activation window
+                    # Only reload after the initial 60s activation window. A
+                    # reload lands on the catalog list, so walk back to
+                    # Cisco Security Cloud → Configuration before reading —
+                    # otherwise every later poll reads an empty page (POD-30).
                     try:
                         await page.reload()
                         await page.wait_for_timeout(3000)
                         await _ise_dismiss_modal(page)
                         await _ise_dismiss_session_info(page)
+                        await _ise_open_scc_configuration(page, log)
                     except Exception:
                         pass
+                _last_status = await _ise_scc_app_status(page)
                 _cbtns = await page.evaluate("""() => {
                     return Array.from(document.querySelectorAll('button'))
                       .map(b => b.innerText.trim().slice(0, 40)).filter(Boolean);
                 }""")
-                _has_deact = any("deactivate" in t.lower() for t in _cbtns)
-                log(f"  poll {_cpoll+1}/18 — buttons={_cbtns[:8]} deactivate_present={_has_deact}")
-                if _has_deact:
-                    log("Active confirmed — Deactivate button present ✓")
+                log(f"  poll {_cpoll+1}/18 — status={_last_status!r} buttons={_cbtns[:8]}")
+                if _last_status == "Active":
+                    log("Active confirmed ✓")
                     _confirmed_active = True
                     break
 
             if not _confirmed_active:
                 await page.screenshot(path=f"/pipeline/host-data/ise_active_timeout_{pod_id}.png", full_page=True)
-                log("WARNING: Deactivate button never appeared in 3 min — check ise_active_timeout.png")
+                log(f"WARNING: ISE never read Active in 3 min (last status {_last_status!r}) — check ise_active_timeout.png")
 
             if new_otp:
                 _ipc_ok, _ipc_msg = _scc_file_ipc(pod_id, new_otp, log)
@@ -4150,8 +4272,11 @@ async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, s
                     return False, f"SCC IPC failed after reactivation: {_ipc_msg}"
                 return True, "ISE → SCC Deactivate+Reactivate + OTP submitted — integration going Active"
             else:
-                _status = "Active" if _confirmed_active else "pending (check ise_active_timeout.png)"
-                return True, f"ISE → SCC Deactivate+Reactivate completed — ISE instance {_status}"
+                if _confirmed_active:
+                    return True, f"ISE → SCC Deactivate+Reactivate completed — ISE instance Active ({_sel_detail})"
+                return True, (f"ISE → SCC Deactivate+Reactivate completed — ISE instance pending: "
+                              f"{_sel_detail} selected and Activate clicked, but ISE still reads "
+                              f"{_last_status or 'no status'} after 3 min (check ise_active_timeout.png)")
 
         except Exception as e:
             return False, f"Deactivate/Reactivate error: {e}"
@@ -4562,6 +4687,65 @@ def ensure_dns(log=None) -> bool:
     return False
 
 
+SCC_REACTIVATE_ATTEMPTS = 3
+
+
+def _scc_reactivate_pending(ok: bool, msg: str) -> bool:
+    """True when a step-3 result means ISE did not end up Active."""
+    return bool(ok) and "instance pending" in (msg or "")
+
+
+def _run_scc_reactivate_with_retries(pod_id: str, creds: dict, session_path: str, log) -> tuple[bool, str]:
+    """Step 3, retried in a FRESH browser while ISE is not confirmed Active.
+
+    A 'pending' result used to be final: the step went green-but-degraded and
+    the card moved on, so nothing reached Secure Access and SGT verify waited
+    40 min for tags that could not come (POD-30, 2026-12-07). Each attempt is
+    a new browser, login and navigation — the same reset that fixed the
+    pxGrid Register flake."""
+    ok, msg = asyncio.run(_phase_ise_scc_deactivate_reactivate_async(pod_id, creds, session_path, log))
+    attempt = 1
+    while _scc_reactivate_pending(ok, msg) and attempt < SCC_REACTIVATE_ATTEMPTS:
+        attempt += 1
+        log(f"ISE instance not Active — retrying step 3 with a fresh browser "
+            f"(attempt {attempt}/{SCC_REACTIVATE_ATTEMPTS})")
+        ok, msg = asyncio.run(_phase_ise_scc_deactivate_reactivate_async(pod_id, creds, session_path, log))
+    if attempt > 1:
+        msg = f"{msg} [after {attempt} attempts]"
+    return ok, msg
+
+
+def ise_reactivate_scc(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
+    """Run ONLY step 3 (with retries) and record it — for the SGT-verify self-heal.
+
+    Unlike ise_run_card(from_step=2) this does not go on to steps 4-6, so it
+    cannot start a second SGT verify while the first is still waiting.
+    Returns (active, message): active=True only when ISE read Active."""
+    _log = log or (lambda s: print(f"  [ise] {s}"))
+    ise_ensure_table(db_path)
+    ensure_dns(_log)
+    creds = _load_creds(pod_id, db_path)
+    if creds is None:
+        return False, f"POD {pod_id} not found or scc_org not set"
+    session_path = str(Path(db_path).parent / "scc_session.json")
+    per_pod = Path(db_path).parent / f"scc_session_{pod_id}.json"
+    if per_pod.exists():
+        session_path = str(per_pod)
+    step = "ise_scc_deactivate_reactivate"
+    _ise_step_set(pod_id, step, "running", "", db_path)
+    try:
+        ok, msg = _run_scc_reactivate_with_retries(pod_id, creds, session_path, _log)
+    except Exception as e:
+        ok, msg = False, f"Exception in {step}: {e}"
+    msg = _sanitize(msg)
+    if ok:
+        _ise_step_set(pod_id, step, "completed", msg, db_path)
+    else:
+        _ise_step_set(pod_id, step, "skipped", f"[soft-fail] {msg}", db_path)
+    _log(f"  \u2192 self-heal step 3: {msg}")
+    return (ok and not _scc_reactivate_pending(ok, msg)), msg
+
+
 def ise_run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[bool, str]:
     """
     Run the ISE integration card for a POD.
@@ -4728,7 +4912,7 @@ def ise_run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tup
             elif step == "ise_cdfmc_integrate":
                 ok, msg = asyncio.run(_phase_ise_cdfmc_integrate_async(pod_id, creds, session_path, _log))
             elif step == "ise_scc_deactivate_reactivate":
-                ok, msg = asyncio.run(_phase_ise_scc_deactivate_reactivate_async(pod_id, creds, session_path, _log))
+                ok, msg = _run_scc_reactivate_with_retries(pod_id, creds, session_path, _log)
             elif step == "ise_sgt_verify":
                 ok, msg = _phase_ise_sgt_verify(pod_id, creds, _log)
             elif step == "ise_meraki_integration":
