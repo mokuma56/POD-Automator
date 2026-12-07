@@ -147,11 +147,14 @@ be named `ciscosdwan.cfg` in `bootflash:` root.
   root on macOS).
 - **SGT verify (ISE step 6)** checks Secure Access every 5 min for up to **40 min**
   (`SGT_VERIFY_WINDOW_S`; container waits 65 min, `SGT_IPC_DEADLINE_S`). 20 min was too
-  short: on 2026-12-07 eight PODs had 0-3 tags at 20 min and all of them ~35 min in.
-  Healthy = 16-24 tags; **more than 24 = duplicate SGTs** → passes with
-  `WARN: duplicate SGTs … Report this` → degraded (red dot, reason in the hover via
-  `ise_degraded_detail`). `Re-verify SGTs` (`/api/ise/sgt-recheck/<pod>`) checks once,
-  immediately, and rewrites the step's status.
+  short: on 2026-12-07 eight PODs had their tags only ~35 min in. **Pass = `Production`,
+  `Main` and `IoT` all present** (`SGT_MUST_HAVE`, exact label — `Production_Servers` is
+  another tag); the total count no longer matters. It reads the FULL list by replaying
+  the page's own API call (`management.api.umbrella.com/.../security_group_tag`, paged) —
+  the table shows only 10 rows. A must-have present **more than once** (leftover from an
+  earlier session's ISE) passes with `WARN: duplicate SGTs … report this` → degraded.
+  Other duplicates are listed for information only. `Re-verify SGTs`
+  (`/api/ise/sgt-recheck/<pod>`) checks once, immediately, and rewrites the step's status.
 
 ### Duo admin UI
 - The application page is ~5,400px tall and its **Save is a submit at y≈5353**. Neither
@@ -287,8 +290,9 @@ NTLM needs MD4, which is disabled in Python 3.14-slim.
 - Package manager: `uv`. Run scripts as `uv run python3 <script>`.
 - Dashboard table column order: POD → Assigned → Session → Status → VPN → Serial →
   SD-WAN → DUO → ISE → SCC Org → Pipeline → Actions → Notes.
-  The DUO and ISE dots are tri-state: green = every step completed, red = failed
-  or degraded, amber = part-way, grey = never run. Grey matters — both cards sit
+  The DUO and ISE dots: green = every step completed, red = failed,
+  orange = degraded only (ISE; `stepIsDegraded` in JS mirrors `_GREEN_BUT_WRONG`),
+  amber = part-way, grey = never run. Grey matters — both cards sit
   outside the core pipeline, so "not run yet" is the normal state for most PODs
   and must not look like a failure. A step marked `skipped` counts as done only
   when it skipped itself deliberately; `ise_run_card` records a stepped-over
