@@ -827,8 +827,8 @@ def api_pods():
             p["ise_done"] = len(idone)
             p["ise_total"] = len(iwant)
             p["ise_configured"] = "yes" if len(idone) == len(iwant) else ""
-            p["ise_failed"] = (any(v[0] == "failed" for v in imap.values())
-                               or bool(idegraded))
+            p["ise_hard_failed"] = any(v[0] == "failed" for v in imap.values())
+            p["ise_failed"] = p["ise_hard_failed"] or bool(idegraded)
             p["ise_degraded"] = len(idegraded)
             # Why each degraded step is degraded, for the ISE dot's hover — a
             # duplicate-SGT WARN must read as "report this", not "stepped over".
@@ -842,6 +842,7 @@ def api_pods():
             p["ise_configured"], p["ise_failed"] = "", False
             p["ise_degraded"] = 0
             p["ise_degraded_detail"] = ""
+            p["ise_hard_failed"] = False
 
         # What was requested for this POD, so the UI can judge it against that
         # rather than against every card that exists.
@@ -8414,85 +8415,109 @@ threading.Thread(target=_cdfmc_otp_watcher, daemon=True, name="cdfmc-otp-watcher
 
 # ── SGT Propagation Verify (step 5) — host-side Playwright ───────────────────
 
-# The lab pushes 16 Security Group Tags from ISE; healthy orgs show 16-24
-# (2026-12-07: POD-17 20, POD-22 24). Any count below 16 means propagation is
-# partial — "more than zero" used to pass PODs 3, 12 and 14 on 2 tags
-# (2026-10-11). Above 24 means the org holds DUPLICATE SGTs (POD-25 showed 27
-# on 2026-12-07): the step still passes, but as degraded with a WARN, so the
-# ISE dot goes red and the hover says to report it.
-SGT_MIN = 16
-SGT_MAX = 24
+# The three SGTs the lab actually depends on (2026-12-07, user): ISE pushes
+# ~24 tags, but only these must be in Secure Access. Exact label match —
+# "Production_Servers" is a different tag. Earlier rules: "more than zero"
+# passed PODs 3, 12 and 14 on 2 tags (2026-10-11); a 16-24 count window was
+# replaced the same day it shipped, because a count cannot say WHICH tags.
+SGT_MUST_HAVE = ("Production", "Main", "IoT")
 SGT_DUP_MARK = "WARN: duplicate SGTs"
 # How long _host_sgt_verify keeps checking. ise_integrations._scc_file_ipc_sgt_verify
 # waits this long PLUS its queue tolerance — keep the two in step.
 SGT_VERIFY_WINDOW_S = 40 * 60
 
 
-def _sgt_count_ok(count: int) -> bool:
-    return count >= SGT_MIN
+def _sgt_evaluate(labels: list) -> tuple:
+    """(ok, message) for one read of the org's SGT labels.
+
+    ok = every must-have tag is present. A must-have that appears more than
+    once (a leftover from an earlier session's ISE beside this one's — seen on
+    6 PODs 2026-12-07) still passes, but the message carries SGT_DUP_MARK, a
+    WARN that _result_contradicts_success turns into 'degraded' on the card.
+    Duplicates of other tags are reported for information only.
+    """
+    from collections import Counter
+    counts = Counter((lbl or "").strip().lower() for lbl in labels)
+    total = len(labels)
+    missing = [n for n in SGT_MUST_HAVE if counts[n.lower()] == 0]
+    dup_must = [f"{n} ×{counts[n.lower()]}" for n in SGT_MUST_HAVE
+                if counts[n.lower()] > 1]
+    must = {n.lower() for n in SGT_MUST_HAVE}
+    names = {(lbl or "").strip().lower(): (lbl or "").strip() for lbl in labels}
+    dup_other = sorted(f"{names[k]} ×{c}" for k, c in counts.items()
+                       if c > 1 and k not in must and k)
+    other = (f"; other duplicates (not must-haves): {', '.join(dup_other)}"
+             if dup_other else "")
+    if missing:
+        return False, (f"missing {', '.join(missing)} — {total} SGT(s) in "
+                       f"Secure Access{other}")
+    if dup_must:
+        return True, (f"{SGT_DUP_MARK} — {', '.join(dup_must)} in Secure Access "
+                      f"({total} SGTs){other}. Production, Main and IoT must each "
+                      f"exist once: report this.")
+    return True, (f"SGT verify passed: Production, Main, IoT present "
+                  f"({total} SGTs){other}")
 
 
-def _sgt_has_duplicates(count: int) -> bool:
-    return count > SGT_MAX
+def _sgt_fetch_labels(ctx, captured_url: str, auth: str) -> list:
+    """Every SGT label, by replaying the SGT page's own API call page by page.
 
-
-def _sgt_pass_message(count: int, when: str) -> str:
-    """Result text for a passing count. Over SGT_MAX it carries a WARN, which
-    _result_contradicts_success turns into 'degraded' on the card."""
-    if _sgt_has_duplicates(count):
-        return (f"{SGT_DUP_MARK} — {count} Security Group Tags found {when}, "
-                f"more than the expected {SGT_MIN}-{SGT_MAX}: the org has "
-                f"duplicate SGTs. Report this.")
-    return f"SGT verify passed: {count} Security Group Tags found {when}"
-
-
-def _sgt_count_from_page(body: str, row_count: int) -> int:
-    """Count from the page's 'N total' label; table rows only if there is none.
-
-    The empty table renders one 'No matches found' row, so the old row-count
-    fallback after a '0 total' reported an empty org as '1 of 16'.
+    The page asks management.api.umbrella.com/.../security_group_tag for 10 at
+    a time and shows 10 rows, so the visible table cannot answer "is Main
+    there twice". Raises RuntimeError on a non-200 answer.
     """
     import re as _re
-    m = _re.search(r'(\d+)\s+total', body or "", _re.IGNORECASE)
-    if m:
-        return int(m.group(1))
-    if "no matches found" in (body or "").lower():
-        return 0
-    return row_count
+    labels, offset, total = [], 0, None
+    while total is None or offset < total:
+        url = _re.sub(r"limit=\d+", "limit=100", captured_url)
+        url = _re.sub(r"offset=\d+", f"offset={offset}", url)
+        r = ctx.request.get(url, headers={"authorization": auth} if auth else {})
+        if r.status != 200:
+            raise RuntimeError(f"SGT list API answered HTTP {r.status}")
+        j = r.json()
+        data = j.get("data") or []
+        total = int(j.get("total", len(data)))
+        labels += [x.get("label", "") for x in data]
+        if not data:
+            break
+        offset += len(data)
+    return labels
 
 
 def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                      skip_wait: bool = False) -> tuple:
-    """Verify Security Group Tags in Secure Access after ISE→SCC propagation.
+    """Verify Production, Main and IoT SGTs reached Secure Access (ISE→SCC).
 
     Checks every 5 min up to 40 min total (8 checks), stopping at the first
-    passing count. 20 min was too short: on 2026-12-07 eight PODs soft-failed
-    with 0-3 tags at 20 min and had them all ~35 min later. Logs elapsed time.
-    If skip_wait=True, checks immediately with no propagation wait (for recheck button).
+    pass. 20 min was too short: on 2026-12-07 eight PODs soft-failed at
+    20 min and had their tags ~35 min later. If skip_wait=True, checks once,
+    immediately (the Re-verify SGTs button).
 
     A browser is open only DURING a check (~30-60s): each check opens its own
-    SCC session and closes it again. It used to hold one Chromium for the whole
-    up-to-20-min wait, idle almost all of it (2026-09-28: 5.5-11 min per POD) —
-    ~0.5 GB of host memory per waiting POD, which is what made running PODs in
-    parallel here expensive.
+    SCC session and closes it again, so waiting PODs hold no Chromium.
     """
-    import re as _re, time as _t
+    import time as _t
     from playwright.sync_api import sync_playwright
 
     MAX_WAIT    = 40 * 60   # 40 min total — must equal SGT_VERIFY_WINDOW_S (tested)
     INTERVAL    = 5  * 60   # check every 5 min
     CHECKS      = MAX_WAIT // INTERVAL
 
-    def _check_once(tag: str) -> tuple:
-        """One check in a fresh browser. Returns (ok, count); ok=None means the
-        SCC session could not be established. Raises on anything else."""
+    def _check_once(tag: str):
+        """One check in a fresh browser. Returns the SGT labels, or None when
+        the SCC session could not be established. Raises on anything else."""
         browser = page = None
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 ctx, page, _eid = _host_scc_open(browser, pod_id, log_fn, session_path)
-                # The SGT URL needs the enterprise id, which comes from the
-                # session just opened (no stored scc_session file needed).
+                cap = {}
+
+                def _on_req(r):
+                    if "security_group_tag" in r.url and "url" not in cap:
+                        cap["url"] = r.url
+                        cap["auth"] = r.headers.get("authorization", "")
+                page.on("request", _on_req)
                 sgt_url = (
                     f"https://security.cisco.com/secure-access/org/{sa_org_id}"
                     f"/resources/securitygrouptags"
@@ -8500,40 +8525,38 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                 )
                 log_fn(f"[sgt-verify] SGT URL: {sgt_url}")
                 page.goto(sgt_url, wait_until="domcontentloaded", timeout=60000)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except Exception:
-                    pass
+                for _ in range(30):
+                    if "url" in cap:
+                        break
+                    page.wait_for_timeout(1000)
                 page.wait_for_timeout(3000)
                 page.screenshot(path=str(DATA_DIR / "data" / f"sgt_verify_{tag}_{pod_id}.png"))
                 if "sign-on" in page.url.lower():
-                    return None, 0
-                body = page.inner_text("body")
-                try:
-                    rows = page.locator("table tbody tr").count()
-                except Exception as _re_err:
-                    log_fn(f"[sgt-verify] could not count table rows: {_re_err}")
-                    rows = 0
-                count = _sgt_count_from_page(body, rows)
-                return _sgt_count_ok(count), count
+                    return None
+                if "url" not in cap:
+                    raise RuntimeError("the Security Group Tags page never asked "
+                                       "for its tag list (page did not load)")
+                return _sgt_fetch_labels(ctx, cap["url"], cap.get("auth", ""))
         except Exception:
             if page:
                 try:
                     page.screenshot(path=str(DATA_DIR / "data" / f"sgt_verify_error_{pod_id}.png"))
-                except Exception:
-                    pass
+                except Exception as _se:
+                    log_fn(f"[sgt-verify] error screenshot failed: {_se}")
             raise
         finally:
             if browser:
                 try:
                     browser.close()
-                except Exception:
-                    pass
+                except Exception as _ce:
+                    log_fn(f"[sgt-verify] browser close: {_ce}")
 
-    def _dup_log(count: int) -> None:
-        if _sgt_has_duplicates(count):
-            log_fn(f"[sgt-verify] ⚠ DUPLICATE SGTs: {count} found, expected "
-                   f"{SGT_MIN}-{SGT_MAX} — marking ISE degraded; report this")
+    def _report(labels) -> tuple:
+        ok, msg = _sgt_evaluate(labels)
+        if ok and msg.startswith(SGT_DUP_MARK):
+            log_fn(f"[sgt-verify] ⚠ DUPLICATE MUST-HAVE SGTs: {msg} — "
+                   f"marking ISE degraded")
+        return ok, msg
 
     _no_session = ("SCC session could not be established — check that this POD's "
                    "org has an idac_url set in Org Credentials")
@@ -8541,20 +8564,18 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
         if skip_wait:
             # ── Immediate recheck — no propagation wait ───────────────────────
             log_fn("[sgt-verify] Immediate recheck — querying SGTs now...")
-            ok, count = _check_once("recheck")
-            if ok is None:
+            labels = _check_once("recheck")
+            if labels is None:
                 return False, _no_session
-            if ok:
-                _dup_log(count)
-                log_fn(f"[sgt-verify] ✓ Found {count} SGTs")
-                return True, _sgt_pass_message(count, "in Secure Access")
-            return False, (f"only {count} of {SGT_MIN} Security Group Tags in Secure Access — "
-                           f"ISE→SCC propagation is incomplete")
+            ok, msg = _report(labels)
+            log_fn(f"[sgt-verify] {'✓' if ok else '✗'} {msg}")
+            return ok, msg
 
         # ── Check every 5 min up to 40 min ───────────────────────────────────
         log_fn(f"[sgt-verify] Checking every 5 min up to {MAX_WAIT // 60} min "
-               f"({CHECKS} checks)...")
+               f"({CHECKS} checks) for Production, Main, IoT...")
         start = _t.time()
+        msg = "no check ran"
         for check_num in range(1, CHECKS + 1):   # checks at 5, 10, ... 40 min
             next_check_at = check_num * INTERVAL
             # Wait with elapsed logging every 60s — no browser open meanwhile.
@@ -8571,23 +8592,26 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
             elapsed = _t.time() - start
             e_mins, e_secs = divmod(int(elapsed), 60)
             log_fn(f"[sgt-verify] Check {check_num}/{CHECKS} at {e_mins:02d}:{e_secs:02d} elapsed...")
-            ok, count = _check_once(f"check{check_num}")
-
-            if ok is None:
+            try:
+                labels = _check_once(f"check{check_num}")
+            except Exception as _ce:
+                # One unreadable page is not a verdict; the next check retries.
+                msg = f"could not read the SGT list: {_ce}"
+                log_fn(f"[sgt-verify] {msg}")
+                continue
+            if labels is None:
                 return False, _no_session
+            ok, msg = _report(labels)
             if ok:
-                _dup_log(count)
-                log_fn(f"[sgt-verify] ✓ Found {count} SGTs at check {check_num} ({e_mins:02d}:{e_secs:02d} elapsed)")
-                return True, _sgt_pass_message(count, f"after {e_mins}m{e_secs:02d}s")
-
+                log_fn(f"[sgt-verify] ✓ at check {check_num} ({e_mins:02d}:{e_secs:02d} elapsed): {msg}")
+                return True, f"{msg} after {e_mins}m{e_secs:02d}s"
             if check_num < CHECKS:
-                log_fn(f"[sgt-verify] {count} of {SGT_MIN} SGTs so far — next check in 5 min...")
+                log_fn(f"[sgt-verify] {msg} — next check in 5 min...")
 
-        log_fn(f"[sgt-verify] ⚠ only {count} of {SGT_MIN} SGTs after {MAX_WAIT // 60} min")
+        log_fn(f"[sgt-verify] ⚠ after {MAX_WAIT // 60} min: {msg}")
         return False, (
-            f"only {count} of {SGT_MIN} Security Group Tags in Secure Access after "
-            f"{MAX_WAIT // 60} min — ISE→SCC propagation is incomplete; they can "
-            f"still arrive later, so try Re-verify SGTs "
+            f"after {MAX_WAIT // 60} min: {msg} — ISE→SCC propagation is "
+            f"incomplete; the tags can still arrive later, so try Re-verify SGTs "
             f"(screenshot: sgt_verify_check{CHECKS}_{pod_id}.png)"
         )
 
@@ -11184,6 +11208,7 @@ DASHBOARD_HTML = """
   .badge.running { background: #3d2200; color: #ffa500; }
   .badge.skipped { background: #3d2200; color: #ffa502; }
   .badge.warn { background: #3d2200; color: #ffa502; }
+  .badge.degraded { background: #3d1c00; color: #ff8c1a; }
   .pod-id { font-weight: 600; color: #02c8ff; cursor: pointer; }
   .pod-id:hover { text-decoration: underline; }
   .notes { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -12503,9 +12528,22 @@ function renderStats(pods) {
 // never been run is grey, because showing it red is indistinguishable from a
 // card that ran and failed — and these two cards sit outside the core pipeline,
 // so "not run yet" is the normal state for most PODs.
-function cardDot(configured, failed, done) {
+// Degraded = the card carried on past a problem worth reporting: a stepped-over
+// '[soft-fail]' skip, or a 'completed' step whose own text says WARN (e.g.
+// duplicate must-have SGTs). Mirrors Python's _GREEN_BUT_WRONG. Shown ORANGE,
+// so it is not mistaken for a hard failure (red) or "part-way" (amber).
+const DEGRADED_ORANGE = '#ff8c1a';
+function stepIsDegraded(st, res) {
+  res = res || '';
+  if (st === 'skipped')   return res.indexOf('[soft-fail]') === 0;
+  if (st === 'completed') return /WARN|instance pending|NOT VERIFIED/.test(res);
+  return false;
+}
+
+function cardDot(configured, failed, done, degraded, hardFailed) {
   if (configured === 'yes') return '#00e68a';   // every step completed
-  if (failed)               return '#ff4757';   // ran and failed, or degraded
+  if (degraded && !hardFailed) return DEGRADED_ORANGE;   // degraded, nothing actually failed
+  if (failed)               return '#ff4757';   // ran and failed
   if (done > 0)             return '#ffa502';   // part-way through
   return '#445566';                             // never run
 }
@@ -12774,7 +12812,7 @@ function renderTable(pods) {
       <td style="font-size:11px;color:#667788">${serial}</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${p.sdwan_online === 'yes' ? '#00e68a' : '#ff4757'}">&#x25cf;</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.duo_configured, p.duo_failed, p.duo_done)}" title="${cardTip('Duo', p.duo_configured, p.duo_failed, p.duo_done, p.duo_total, 0)}">&#x25cf;</td>
-      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.ise_configured, p.ise_failed, p.ise_done)}" title="${cardTip('ISE', p.ise_configured, p.ise_failed, p.ise_done, p.ise_total, p.ise_degraded, p.ise_degraded_detail)}">&#x25cf;</td>
+      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.ise_configured, p.ise_failed, p.ise_done, p.ise_degraded, p.ise_hard_failed)}" title="${cardTip('ISE', p.ise_configured, p.ise_failed, p.ise_done, p.ise_total, p.ise_degraded, p.ise_degraded_detail)}">&#x25cf;</td>
       <td style="font-size:11px;color:#667788;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${p.scc_org||''}">${p.scc_org ? '<span style="color:#02c8ff">&#x25cf;</span> ' + (p.scc_org.match(/pseudoco-(\\d+)--/) ? p.scc_org.match(/pseudoco-(\\d+)--/)[1] : p.scc_org) : '<span style="color:#667788">—</span>'}</td>
       <td>${pipeLabel}</td>
       <td style="display:flex;gap:4px;flex-wrap:wrap;">
@@ -13378,8 +13416,8 @@ async function renderAddonPhases(podId) {
       const label = (ph.labels && ph.labels[name]) ? ph.labels[name] : name.replace(/_/g, ' ');
       // A "skipped" row carrying [soft-fail] is a stepped-over failure, not a
       // deliberate skip — colour it as the degradation it is.
-      const degraded = st === 'skipped' && res.indexOf('[soft-fail]') === 0;
-      const border = degraded ? 'border-left:3px solid #ff4757;'
+      const degraded = stepIsDegraded(st, res);
+      const border = degraded ? 'border-left:3px solid ' + DEGRADED_ORANGE + ';'
                    : st === 'skipped' ? 'border-left:3px solid #ffa502;'
                    : st === 'failed'  ? 'border-left:3px solid #ff4757;' : '';
       const dur = formatDur(byName[name] && byName[name].started_at,
@@ -13387,7 +13425,7 @@ async function renderAddonPhases(podId) {
       return '<div class="step-card" style="' + border + '">'
         + '<div class="step-num">' + ph.title + ' ' + (i + 1) + '/' + order.length + '</div>'
         + '<div class="step-name">' + escHtml(label) + '</div>'
-        + pipelineBadge(degraded ? 'failed' : st, res, name)
+        + (degraded ? '<span class="badge degraded">Degraded</span>' : pipelineBadge(st, res, name))
         + '<div class="step-result">' + escHtml(res.slice(0, 60)) + '</div>'
         + (dur ? '<div class="step-dur">' + dur + '</div>' : '')
         + '</div>';
@@ -18039,7 +18077,9 @@ function renderIseGrid(podId, data) {
     const st     = info.status || 'pending';
     const result = (info.result || '').substring(0, 180);
     const dur    = formatDur(info.started_at, info.completed_at);
-    const cardBorder = st === 'failed'    ? 'border-left:3px solid #ff4757;'
+    const degr   = stepIsDegraded(st, info.result);
+    const cardBorder = degr                ? 'border-left:3px solid ' + DEGRADED_ORANGE + ';'
+                     : st === 'failed'    ? 'border-left:3px solid #ff4757;'
                      : st === 'running'   ? 'border-left:3px solid #02c8ff;'
                      : st === 'completed' ? 'border-left:3px solid #00e68a;'
                      : st === 'skipped'   ? 'border-left:3px solid #445566;opacity:0.7;'
@@ -18047,7 +18087,7 @@ function renderIseGrid(podId, data) {
     html += '<div class="step-card" style="' + cardBorder + '">';
     html += '<div class="step-num">Step ' + (i+1) + '/' + total + '</div>';
     html += '<div class="step-name">' + (ISE_STEP_LABELS[s]||s) + '</div>';
-    html += pipelineBadge(st);
+    html += degr ? '<span class="badge degraded">Degraded</span>' : pipelineBadge(st);
     if (result) html += '<div class="step-result">' + escHtml(result.split('\\n')[0]) + '</div>';
     if (dur)    html += '<div class="step-dur">' + dur + '</div>';
     html += '</div>';
