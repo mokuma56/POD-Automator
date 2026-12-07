@@ -8440,8 +8440,8 @@ def _sgt_pass_message(count: int, when: str) -> str:
     """Result text for a passing count. Over SGT_MAX it carries a WARN, which
     _result_contradicts_success turns into 'degraded' on the card."""
     if _sgt_has_duplicates(count):
-        return (f"{SGT_DUP_MARK} — {count} Security Group Tags in Secure Access "
-                f"{when}, more than the expected {SGT_MIN}-{SGT_MAX}: the org has "
+        return (f"{SGT_DUP_MARK} — {count} Security Group Tags found {when}, "
+                f"more than the expected {SGT_MIN}-{SGT_MAX}: the org has "
                 f"duplicate SGTs. Report this.")
     return f"SGT verify passed: {count} Security Group Tags found {when}"
 
