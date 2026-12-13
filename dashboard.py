@@ -9539,6 +9539,74 @@ def _upsert_pod(conn, rec, note):
     _delete_all_pod_data(conn, pod_id)
 
 
+# ---- One Lab proctor console (seats.onecisco-lab.com) ----
+# Sends ONLY POD number, site, dCloud session ID and PseudoCo org of the PODs the user ticks -- never credentials.
+# The seat site lists them under "PODs from POD Automator"; a proctor then creates an event from them (or ignores
+# them). Token: ~/.one_lab_proctor/import.token, written by one_lab_proctor/node2/arm.sh import-token.
+ONESEAT_URL = os.environ.get("ONESEAT_URL", "https://seats.onecisco-lab.com:5000").rstrip("/")
+ONESEAT_TOKEN_FILE = Path(os.environ.get("ONESEAT_IMPORT_TOKEN_FILE",
+                                         str(Path.home() / ".one_lab_proctor" / "import.token")))
+
+
+def _oneseat_pods(pod_ids=None):
+    rows = _db().execute("SELECT pod_id, pod_number, pod_site, session_id, scc_org FROM pods "
+                         "ORDER BY pod_number, pod_id").fetchall()
+    out = []
+    for r in rows:
+        if pod_ids is not None and r["pod_id"] not in pod_ids:
+            continue
+        m = re.search(r"pseudoco-(\d{3,4})", str(r["scc_org"] or ""), re.I)
+        out.append({"pod_id": r["pod_id"], "pod": str(r["pod_number"] or ""), "site": (r["pod_site"] or "").lower(),
+                    "session": str(r["session_id"] or ""), "org": m.group(1) if m else ""})
+    return out
+
+
+@app.route("/api/oneseat/pods")
+def oneseat_pods():
+    return jsonify({"pods": _oneseat_pods(), "token_set": ONESEAT_TOKEN_FILE.is_file(), "url": ONESEAT_URL})
+
+
+@app.route("/api/oneseat/seats.csv")
+def oneseat_seats_csv():
+    ids = [i for i in request.args.get("pods", "").split(",") if i] or None
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["pod_number", "pod_site", "session_id", "scc_org"])
+    for p in _oneseat_pods(ids):
+        w.writerow([p["pod"], p["site"], p["session"], f"PseudoCo-{p['org']}" if p["org"] else ""])
+    resp = make_response(buf.getvalue())
+    resp.headers["Content-Type"] = "text/csv"
+    resp.headers["Content-Disposition"] = "attachment; filename=seats.csv"
+    return resp
+
+
+@app.route("/api/oneseat/send", methods=["POST"])
+def oneseat_send():
+    import urllib.request
+    import urllib.error
+    ids = [str(i) for i in (request.get_json(silent=True) or {}).get("pod_ids", [])]
+    pods = [p for p in _oneseat_pods(ids) if p["org"]]
+    if not pods:
+        return jsonify({"error": "None of the ticked PODs has a PseudoCo org yet (the pipeline learns it)."}), 400
+    if not ONESEAT_TOKEN_FILE.is_file():
+        return jsonify({"error": "No import token. Run one_lab_proctor/node2/arm.sh import-token on this Mac."}), 400
+    token = ONESEAT_TOKEN_FILE.read_text().strip()
+    body = json.dumps({"source": "POD Automator", "pods": [{k: p[k] for k in ("pod", "site", "session", "org")}
+                                                           for p in pods]}).encode()
+    rq = urllib.request.Request(ONESEAT_URL + "/api/import", data=body, method="POST",
+                                headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(rq, timeout=20) as r:
+            res = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return jsonify({"error": f"Seat site answered {e.code}"
+                        + (" (import token not accepted; run arm.sh import-token)" if e.code == 401 else "")}), 502
+    except (urllib.error.URLError, OSError) as e:
+        return jsonify({"error": f"Can't reach the seat site: {e}"}), 502
+    return jsonify({"ok": True, "sent": res.get("pods", len(pods)),
+                    "skipped": len(ids) - len(pods)})
+
+
 @app.route("/api/upload-event", methods=["POST"])
 def upload_event():
     if "file" not in request.files:
@@ -11499,6 +11567,22 @@ DASHBOARD_HTML = """
         <input id="start-pod-input" type="number" min="1" value="1" style="width:56px;background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:4px 6px;font-size:11px;">
         <button onclick="toggleAddPodForm()" style="margin-left:auto;padding:4px 8px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">+ Add Single POD</button>
       </div>
+      <div style="margin-top:6px;">
+        <button onclick="oneseatOpen()" title="Send POD number, session ID and PseudoCo org (no passwords or keys) to the One Lab proctor console, where you can create an event from them" style="width:100%;padding:4px 8px;background:#0d1e30;border:1px solid #f5a623;color:#f5a623;border-radius:4px;cursor:pointer;font-size:11px;">&#8599; Send PODs to proctor console</button>
+      </div>
+      <div id="oneseat-panel" style="display:none;margin-top:8px;border-top:1px solid #1a3a5a;padding-top:8px;font-size:11px;">
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;color:#8899aa;">
+          <span>Tick PODs (only those with a PseudoCo org can be sent)</span>
+          <a href="#" onclick="oneseatAll(true);return false;" style="margin-left:auto;color:#02c8ff;">all</a>
+          <a href="#" onclick="oneseatAll(false);return false;" style="color:#02c8ff;">none</a>
+        </div>
+        <div id="oneseat-list" style="max-height:180px;overflow:auto;display:grid;grid-template-columns:1fr 1fr;gap:2px 8px;"></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
+          <span id="oneseat-msg" style="flex:1;color:#8899aa;"></span>
+          <button onclick="oneseatCsv()" style="padding:4px 10px;background:#0d1e30;border:1px solid #445566;color:#c9d1d9;border-radius:4px;cursor:pointer;font-size:11px;">Seats CSV</button>
+          <button onclick="oneseatSend()" style="padding:4px 10px;background:#0d1e30;border:1px solid #f5a623;color:#f5a623;border-radius:4px;cursor:pointer;font-size:11px;">Send</button>
+        </div>
+      </div>
       <div id="add-pod-form" style="display:none;margin-top:8px;border-top:1px solid #1a3a5a;padding-top:8px;">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
           <input id="ap-pod" type="number" min="1" placeholder="POD # *" style="background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:4px 6px;font-size:11px;">
@@ -11935,6 +12019,33 @@ const PIPELINE_ORDER = [
   "scc_reset_check",
   "meraki_cleanup",
 ];
+
+// ---- One Lab proctor console: send POD / session / org (never credentials)
+async function oneseatOpen() {
+  const panel = document.getElementById('oneseat-panel');
+  if (panel.style.display !== 'none') { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  const msg = document.getElementById('oneseat-msg');
+  msg.textContent = 'Loading...';
+  const d = await (await fetch('/api/oneseat/pods')).json();
+  document.getElementById('oneseat-list').innerHTML = d.pods.map(p =>
+    '<label style="color:' + (p.org ? '#c9d1d9' : '#556677') + '"><input type="checkbox" class="oneseat-cb" value="' + escHtml(p.pod_id) + '"' +
+    (p.org ? ' checked' : ' disabled') + '> POD ' + escHtml(p.pod || '?') + (p.site ? ' ' + escHtml(p.site.toUpperCase()) : '') +
+    ' · ' + (p.org ? escHtml(p.org) : 'no org yet') + '</label>').join('') || '<span style="color:#8899aa">No PODs loaded.</span>';
+  msg.innerHTML = d.token_set ? '' : '<span style="color:#ffa502">No import token yet: run arm.sh import-token</span>';
+}
+function oneseatAll(on) { document.querySelectorAll('.oneseat-cb:not([disabled])').forEach(c => c.checked = on); }
+function oneseatPicked() { return [...document.querySelectorAll('.oneseat-cb:checked')].map(c => c.value); }
+function oneseatCsv() { location.href = '/api/oneseat/seats.csv?pods=' + encodeURIComponent(oneseatPicked().join(',')); }
+async function oneseatSend() {
+  const ids = oneseatPicked(), msg = document.getElementById('oneseat-msg');
+  if (!ids.length) { msg.textContent = 'Tick at least one POD.'; return; }
+  msg.textContent = 'Sending...';
+  const r = await fetch('/api/oneseat/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pod_ids: ids }) });
+  const d = await r.json();
+  msg.innerHTML = d.error ? '<span style="color:#ff4757">' + escHtml(d.error) + '</span>'
+    : '<span style="color:#00e68a">Sent ' + d.sent + ' PODs. Create the event in the proctor console.</span>';
+}
 
 async function handleFile(file) {
   if (!file) return;
