@@ -175,6 +175,14 @@ def _migrate():
         conn.execute("ALTER TABLE pods ADD COLUMN pod_site TEXT DEFAULT ''")
     except Exception:
         pass
+    # Migration: dCloud Event Id (first column of the EventsDetails export) + its window, for the One Lab seat site.
+    # event_id may also hold the random OCEL-... ID the seat site gave a POD sent without one.
+    for _col_sql in ("ALTER TABLE pods ADD COLUMN event_id TEXT DEFAULT ''",
+                     "ALTER TABLE pods ADD COLUMN event_meta TEXT DEFAULT ''"):
+        try:
+            conn.execute(_col_sql)
+        except Exception:
+            pass
     # Migration: add SCC API credentials columns
     try:
         conn.execute("ALTER TABLE pods ADD COLUMN scc_api_key TEXT DEFAULT ''")
@@ -9454,6 +9462,11 @@ def _parse_event_rows(fieldnames, rows, start_pod=1):
     router_ip_col = _col("router_ip", "router ip", "router-ip", "device ip", "device_ip")
     assigned_col = _col("assigned_to", "assigned", "cco id", "cco_id", "attendee", "student")
     pod_col = _col("POD Number", "pod_number", "POD", "Pod", "Session Number")
+    ev_col = _col("Event Id", "event_id", "event id")
+    ev_tz_col = _col("Event Timezone", "event_tz")
+    ev_start_col = _col("Event Start", "event_start")
+    ev_stop_col = _col("Event Stop", "event_stop")
+    ev_name_col = _col("Session Name")
 
     def _get(row, col):
         return row.get(col, "") if col else ""
@@ -9498,6 +9511,9 @@ def _parse_event_rows(fieldnames, rows, start_pod=1):
             "router_serial": router_serial,
             "device_data": device_data,
             "assigned_to": _get(row, assigned_col),
+            "event_id": _get(row, ev_col),
+            "event_meta": {"tz": _get(row, ev_tz_col), "start": _get(row, ev_start_col),
+                           "stop": _get(row, ev_stop_col), "name": _get(row, ev_name_col)},
         })
     return records, warnings
 
@@ -9527,6 +9543,9 @@ def _upsert_pod(conn, rec, note):
             (pod_id, status, device_data, router_serial, vpn_host, vpn_user, vpn_pass, router_ip, session_id, assigned_to, notes)
             VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (pod_id,) + vals + (assigned_to, note))
+    if rec.get("event_id"):
+        conn.execute("UPDATE pods SET event_id=?, event_meta=? WHERE pod_id=?",
+                     (rec["event_id"], json.dumps(rec.get("event_meta") or {}), pod_id))
     # Clear EVERY pod_id-keyed table, not just pipeline_steps. Loading a new
     # session onto this pod_id resets the POD to 'pending', but the Duo and ISE
     # card rows used to survive it — so a freshly loaded POD inherited the
@@ -9541,15 +9560,16 @@ def _upsert_pod(conn, rec, note):
 
 # ---- One Lab proctor console (seats.onecisco-lab.com) ----
 # Sends ONLY POD number, site, dCloud session ID and PseudoCo org of the PODs the user ticks -- never credentials.
-# The seat site lists them under "PODs from POD Automator"; a proctor then creates an event from them (or ignores
-# them). Token: ~/.one_lab_proctor/import.token, written by one_lab_proctor/node2/arm.sh import-token.
+# Each send carries one event ID (the dCloud Event Id from the EventsDetails CSV, or blank for a single POD, which the
+# seat site answers with a random OCEL-... ID that is stored back on the POD). The seat site lists them under
+# "PODs for events"; a proctor then creates or adds to that event (or ignores them). Token: ~/.one_lab_proctor/import.token, written by one_lab_proctor/node2/arm.sh import-token.
 ONESEAT_URL = os.environ.get("ONESEAT_URL", "https://seats.onecisco-lab.com:5000").rstrip("/")
 ONESEAT_TOKEN_FILE = Path(os.environ.get("ONESEAT_IMPORT_TOKEN_FILE",
                                          str(Path.home() / ".one_lab_proctor" / "import.token")))
 
 
 def _oneseat_pods(pod_ids=None):
-    rows = _db().execute("SELECT pod_id, pod_number, pod_site, session_id, scc_org FROM pods "
+    rows = _db().execute("SELECT pod_id, pod_number, pod_site, session_id, scc_org, event_id, event_meta FROM pods "
                          "ORDER BY pod_number, pod_id").fetchall()
     out = []
     for r in rows:
@@ -9557,8 +9577,36 @@ def _oneseat_pods(pod_ids=None):
             continue
         m = re.search(r"pseudoco-(\d{3,4})", str(r["scc_org"] or ""), re.I)
         out.append({"pod_id": r["pod_id"], "pod": str(r["pod_number"] or ""), "site": (r["pod_site"] or "").lower(),
-                    "session": str(r["session_id"] or ""), "org": m.group(1) if m else ""})
+                    "session": str(r["session_id"] or ""), "org": m.group(1) if m else "",
+                    "event_id": str(r["event_id"] or ""), "event_meta": _json_or_empty(r["event_meta"])})
     return out
+
+
+def _json_or_empty(v):
+    try:
+        d = json.loads(v or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _oneseat_event(pods, typed):
+    """(event_id, error) for one send. A typed ID wins; otherwise PODs from different stored events go in separate
+    sends; several PODs with no event need the dCloud Event Id typed; a single POD
+    with none goes blank, so the seat site gives it its own random event ID."""
+    typed = (typed or "").strip().upper()
+    known = {p["event_id"].upper() for p in pods if p["event_id"]}
+    if typed and typed.isdigit() is False and not typed.startswith("OCEL-"):
+        return None, "Event ID: the dCloud Event Id (numbers only, first column of the EventsDetails CSV)."
+    if typed:                        # typed wins: PODs are reused, so an older stored ID must not block a new event
+        return typed, None
+    if len(known) > 1:
+        return None, f"These PODs are in different events ({', '.join(sorted(known))}); send each event separately."
+    if known and all(p["event_id"] for p in pods):
+        return known.pop(), None
+    if len(pods) == 1:
+        return "", None
+    return None, "Enter the dCloud Event Id for these PODs (first column of the EventsDetails CSV)."
 
 
 @app.route("/api/oneseat/pods")
@@ -9571,9 +9619,11 @@ def oneseat_seats_csv():
     ids = [i for i in request.args.get("pods", "").split(",") if i] or None
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["pod_number", "pod_site", "session_id", "scc_org"])
+    w.writerow(["event_id", "event_tz", "event_start", "event_stop", "pod_number", "pod_site", "session_id", "scc_org"])
     for p in _oneseat_pods(ids):
-        w.writerow([p["pod"], p["site"], p["session"], f"PseudoCo-{p['org']}" if p["org"] else ""])
+        m = p["event_meta"]
+        w.writerow([p["event_id"], m.get("tz", ""), m.get("start", ""), m.get("stop", ""), p["pod"], p["site"],
+                    p["session"], f"PseudoCo-{p['org']}" if p["org"] else ""])
     resp = make_response(buf.getvalue())
     resp.headers["Content-Type"] = "text/csv"
     resp.headers["Content-Disposition"] = "attachment; filename=seats.csv"
@@ -9584,26 +9634,55 @@ def oneseat_seats_csv():
 def oneseat_send():
     import urllib.request
     import urllib.error
-    ids = [str(i) for i in (request.get_json(silent=True) or {}).get("pod_ids", [])]
+    data = request.get_json(silent=True) or {}
+    ids = [str(i) for i in data.get("pod_ids", [])]
     pods = [p for p in _oneseat_pods(ids) if p["org"]]
     if not pods:
         return jsonify({"error": "None of the ticked PODs has a PseudoCo org yet (the pipeline learns it)."}), 400
+    event_id, err = _oneseat_event(pods, str(data.get("event_id", "")))
+    if err:
+        return jsonify({"error": err}), 400
+    meta = next((p["event_meta"] for p in pods if p["event_id"].upper() == event_id and p["event_meta"]), {})
     if not ONESEAT_TOKEN_FILE.is_file():
         return jsonify({"error": "No import token. Run one_lab_proctor/node2/arm.sh import-token on this Mac."}), 400
     token = ONESEAT_TOKEN_FILE.read_text().strip()
-    body = json.dumps({"source": "POD Automator", "pods": [{k: p[k] for k in ("pod", "site", "session", "org")}
-                                                           for p in pods]}).encode()
+    body = json.dumps({"source": "POD Automator", "event_id": event_id, "event_meta": meta,
+                       "pods": [{k: p[k] for k in ("pod", "site", "session", "org")} for p in pods]}).encode()
     rq = urllib.request.Request(ONESEAT_URL + "/api/import", data=body, method="POST",
                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
     try:
         with urllib.request.urlopen(rq, timeout=20) as r:
             res = json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
+        try:
+            why = json.loads(e.read() or b"{}").get("error", "")
+        except ValueError:
+            why = ""
+        typed = str(data.get("event_id", "")).strip()
+        if e.code == 409 and not typed and event_id and "has ended" in why:
+            # A reused POD still holds the ID of an event that ended: forget it, so the next send starts fresh.
+            conn = _db()
+            try:
+                conn.executemany("UPDATE pods SET event_id='' WHERE pod_id=? AND upper(event_id)=?",
+                                 [(p["pod_id"], event_id) for p in pods])
+                conn.commit()
+            finally:
+                conn.close()
+            why += " Cleared the old ID from these PODs: type the new dCloud Event Id (or leave it blank for one POD) and send again."
         return jsonify({"error": f"Seat site answered {e.code}"
-                        + (" (import token not accepted; run arm.sh import-token)" if e.code == 401 else "")}), 502
+                        + (" (import token not accepted; run arm.sh import-token)" if e.code == 401 else "")
+                        + (f": {why}" if why and e.code != 401 else "")}), 502
     except (urllib.error.URLError, OSError) as e:
         return jsonify({"error": f"Can't reach the seat site: {e}"}), 502
-    return jsonify({"ok": True, "sent": res.get("pods", len(pods)),
+    got = str(res.get("event_id") or "")
+    if got:                                   # re-sends of these PODs land in the same event
+        conn = _db()
+        try:
+            conn.executemany("UPDATE pods SET event_id=? WHERE pod_id=?", [(got, p["pod_id"]) for p in pods])
+            conn.commit()
+        finally:
+            conn.close()
+    return jsonify({"ok": True, "sent": res.get("pods", len(pods)), "event_id": got,
                     "skipped": len(ids) - len(pods)})
 
 
@@ -11578,6 +11657,11 @@ DASHBOARD_HTML = """
         </div>
         <div id="oneseat-list" style="max-height:180px;overflow:auto;display:grid;grid-template-columns:1fr 1fr;gap:2px 8px;"></div>
         <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
+          <label style="color:#8899aa;">Event ID</label>
+          <input id="oneseat-ev" placeholder="dCloud Event Id" style="width:120px;padding:3px 6px;background:#0a1628;border:1px solid #445566;color:#c9d1d9;border-radius:4px;font-size:11px;">
+          <span style="color:#556677;">blank only for a single POD (gets a random ID)</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
           <span id="oneseat-msg" style="flex:1;color:#8899aa;"></span>
           <button onclick="oneseatCsv()" style="padding:4px 10px;background:#0d1e30;border:1px solid #445566;color:#c9d1d9;border-radius:4px;cursor:pointer;font-size:11px;">Seats CSV</button>
           <button onclick="oneseatSend()" style="padding:4px 10px;background:#0d1e30;border:1px solid #f5a623;color:#f5a623;border-radius:4px;cursor:pointer;font-size:11px;">Send</button>
@@ -12031,7 +12115,9 @@ async function oneseatOpen() {
   document.getElementById('oneseat-list').innerHTML = d.pods.map(p =>
     '<label style="color:' + (p.org ? '#c9d1d9' : '#556677') + '"><input type="checkbox" class="oneseat-cb" value="' + escHtml(p.pod_id) + '"' +
     (p.org ? ' checked' : ' disabled') + '> POD ' + escHtml(p.pod || '?') + (p.site ? ' ' + escHtml(p.site.toUpperCase()) : '') +
-    ' · ' + (p.org ? escHtml(p.org) : 'no org yet') + '</label>').join('') || '<span style="color:#8899aa">No PODs loaded.</span>';
+    ' · ' + (p.org ? escHtml(p.org) : 'no org yet') + (p.event_id ? ' <span style="color:#8899aa">· ev ' + escHtml(p.event_id) + '</span>' : '') + '</label>').join('') || '<span style="color:#8899aa">No PODs loaded.</span>';
+  const evs = [...new Set(d.pods.filter(p => p.org && p.event_id).map(p => p.event_id))];
+  document.getElementById('oneseat-ev').value = evs.length === 1 ? evs[0] : '';
   msg.innerHTML = d.token_set ? '' : '<span style="color:#ffa502">No import token yet: run arm.sh import-token</span>';
 }
 function oneseatAll(on) { document.querySelectorAll('.oneseat-cb:not([disabled])').forEach(c => c.checked = on); }
@@ -12041,10 +12127,10 @@ async function oneseatSend() {
   const ids = oneseatPicked(), msg = document.getElementById('oneseat-msg');
   if (!ids.length) { msg.textContent = 'Tick at least one POD.'; return; }
   msg.textContent = 'Sending...';
-  const r = await fetch('/api/oneseat/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pod_ids: ids }) });
+  const r = await fetch('/api/oneseat/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pod_ids: ids, event_id: document.getElementById('oneseat-ev').value.trim() }) });
   const d = await r.json();
   msg.innerHTML = d.error ? '<span style="color:#ff4757">' + escHtml(d.error) + '</span>'
-    : '<span style="color:#00e68a">Sent ' + d.sent + ' PODs. Create the event in the proctor console.</span>';
+    : '<span style="color:#00e68a">Sent ' + d.sent + ' PODs to event ' + escHtml(d.event_id || '') + '. Create or add to the event in the proctor console.</span>';
 }
 
 async function handleFile(file) {
