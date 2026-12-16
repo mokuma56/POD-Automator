@@ -15,6 +15,7 @@ import email.utils
 import time
 import re
 import os
+import threading
 from typing import Optional
 import requests
 
@@ -1919,6 +1920,8 @@ SESSION_AUTOMATION_LOG = r"C:\dcloud\session_automation.log"
 def read_idac_url_from_session(pod_id: str, log=None) -> str:
     r"""Read the iDAC URL dCloud already created for this session. Read-only.
 
+    DUO-SCC org mode never uses iDAC: returns a placeholder that _scc_open_session ignores.
+
     dCloud writes the session's iDAC URL into C:\dcloud\session_automation.log
     on the jump host when the pod spins up. That URL corresponds to the orgs the
     pod was PROVISIONED with, which is exactly what we want — verified
@@ -1931,6 +1934,8 @@ def read_idac_url_from_session(pod_id: str, log=None) -> str:
 
     Returns "" when no URL can be read; callers must not fall back to minting.
     """
+    if _org_mode(pod_id):
+        return "duo-scc://automator"
     import re as _re
     _log = log or (lambda m: None)
     try:
@@ -1991,6 +1996,66 @@ def read_idac_url_from_session(pod_id: str, log=None) -> str:
 # sa_scim_token / sa_scim_url: those belong to Secure Access, whose org is stable
 # across sessions, and the token already has its own validity probe
 # (_scim_token_valid) in the saml_scim_config gate.
+# ── DUO-SCC org mode ──────────────────────────────────────────────────────────
+# duo_scc.run_card reuses the Duo card's SSO/SAML/SCIM functions unchanged except at
+# three points, switched per thread while `with org_mode(ctx):` is active for ctx.pod_id:
+#   * the org_credentials row they read becomes ctx.row (keys from ~/.one_lab_automator/duo)
+#   * duo_passkey_login / _scc_open_session become the automator's Duo / SCC sign-in
+#   * their org_credentials writes go to ctx.save(**fields) (the org json), never the DB
+# Per thread, so a duo card running on another POD at the same time is untouched.
+_ORG_MODE = threading.local()
+
+
+def _org_mode(pod_id: str = ""):
+    om = getattr(_ORG_MODE, "ctx", None)
+    if om is None or (pod_id and om.pod_id != pod_id):
+        return None
+    return om
+
+
+@contextlib.contextmanager
+def org_mode(ctx):
+    prev = getattr(_ORG_MODE, "ctx", None)
+    _ORG_MODE.ctx = ctx
+    try:
+        yield ctx
+    finally:
+        _ORG_MODE.ctx = prev
+
+
+def _oc_for(pod_id: str, oc: dict) -> dict:
+    """The credentials row a reused function should see: the org json in org mode, else the DB row."""
+    om = _org_mode(pod_id)
+    return dict(om.row) if om else oc
+
+
+def _oc_save(pod_id: str, db_path: str, org_num, sql: str, params: tuple, **fields) -> None:
+    """One org_credentials write: to the org json in org mode, else the given UPDATE."""
+    om = _org_mode(pod_id)
+    if om:
+        om.save(**fields)
+        return
+    import sqlite3 as _sq
+    with contextlib.closing(_sq.connect(db_path)) as conn, conn:
+        conn.execute(sql, params)
+
+
+def _duo_scc_owner(pod_id: str, db_path: str) -> str:
+    """Non-empty when DUO-SCC has bound this POD's org Duo to it (and this is not DUO-SCC itself).
+
+    Every legacy-path function that rewrites AD1's authproxy.cfg for a POD calls
+    this first: on such a POD org_credentials holds a stale session Duo, and
+    writing its keys would cut the POD off the persistent org (duo_scc.py).
+    """
+    if _org_mode(pod_id):
+        return ""
+    try:
+        import duo_scc as _dscc
+    except ImportError:
+        return ""
+    return _dscc.owns_pod(pod_id, db_path)
+
+
 DUO_SESSION_SCOPED_COLUMNS = (
     "duo_ikey", "duo_skey", "duo_host",
     "duo_admin_email", "duo_admin_password", "duo_admin_host",
@@ -3351,6 +3416,7 @@ def duo_setup_secure_access_app(pod_id: str, db_path: str, log=None) -> tuple[bo
         org_num = m.group(1)
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (org_num,)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     scim_tok = (oc.get("sa_scim_token") or "").strip()
     scim_url = (oc.get("sa_scim_url") or "").strip() or "https://api.sse.cisco.com/identity/v2/scim"
@@ -3667,10 +3733,10 @@ def duo_setup_secure_access_app(pod_id: str, db_path: str, log=None) -> tuple[bo
                 pass
         ok = total > 0
 
-        with contextlib.closing(_sq.connect(db_path)) as conn, conn:
-            conn.execute("UPDATE org_credentials SET duo_saml_app_ikey=?, "
-                         "updated_at=datetime('now') WHERE org_number=?",
-                         (app_ikey, org_num))
+        _oc_save(pod_id, db_path, org_num,
+                 "UPDATE org_credentials SET duo_saml_app_ikey=?, "
+                 "updated_at=datetime('now') WHERE org_number=?",
+                 (app_ikey, org_num), duo_saml_app_ikey=app_ikey)
         _log(f"stored duo_saml_app_ikey={app_ikey}")
 
         # ── Single Sign-On tab: enable the app for all users ──────────────────
@@ -4160,8 +4226,12 @@ def _scc_open_session(ctx, idac_url: str, log=None, db_path: str = ""):
 
     No password is involved and no org is rotated — loading a stored iDAC URL
     is read-only (only idac_sdk reprovisions).  Returns (page, enterprise_id).
+    In DUO-SCC org mode: the automator's SCC tab in this ctx (idac_url is ignored).
     """
     _log = log or (lambda s: None)
+    _om = _org_mode()
+    if _om:
+        return _om.scc_page(ctx, _log)
     pg = ctx.new_page()
     pg.goto(idac_url, wait_until="load", timeout=45_000)
     pg.wait_for_timeout(5_000)
@@ -4562,6 +4632,7 @@ def sa_generate_scim_token_ui(pod_id: str, db_path: str, log=None) -> tuple[bool
         org_num = m.group(1)
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (org_num,)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     # Prefer the LIVE session's iDAC URL over the stored one, same as every
     # other caller of _scc_open_session — org_credentials.idac_url is a cache
@@ -4663,16 +4734,18 @@ def sa_generate_scim_token_ui(pod_id: str, db_path: str, log=None) -> tuple[bool
 
         # The provisioning URL is needed verbatim by the Duo application in
         # section 3, so keep it rather than only logging it.
-        with contextlib.closing(_sq.connect(db_path)) as conn, conn:
-            try:
-                conn.execute("ALTER TABLE org_credentials ADD COLUMN "
-                             "sa_scim_url TEXT DEFAULT ''")
-            except Exception:
-                pass
-            conn.execute("UPDATE org_credentials SET sa_scim_token=?, sa_scim_url=?, "
-                         "updated_at=datetime('now') WHERE org_number=?",
-                         (token, url or "https://api.sse.cisco.com/identity/v2/scim",
-                          org_num))
+        if not _org_mode(pod_id):
+            with contextlib.closing(_sq.connect(db_path)) as conn, conn:
+                try:
+                    conn.execute("ALTER TABLE org_credentials ADD COLUMN "
+                                 "sa_scim_url TEXT DEFAULT ''")
+                except Exception:
+                    pass
+        _scim_url = url or "https://api.sse.cisco.com/identity/v2/scim"
+        _oc_save(pod_id, db_path, org_num,
+                 "UPDATE org_credentials SET sa_scim_token=?, sa_scim_url=?, "
+                 "updated_at=datetime('now') WHERE org_number=?",
+                 (token, _scim_url, org_num), sa_scim_token=token, sa_scim_url=_scim_url)
         _log(f"SCIM token stored ({len(token)} chars); provisioning URL {url or 'n/a'}")
         _scc_click(t, "Done")
         return True, f"SCIM token generated for org {org_num} ({len(token)} chars)"
@@ -4688,7 +4761,8 @@ def sa_generate_scim_token_ui(pod_id: str, db_path: str, log=None) -> tuple[bool
             pass
 
 
-def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
+def duo_sync_now(pod_id: str, db_path: str, log=None, *,
+                 admin_page=None, org_creds: dict = None) -> tuple[bool, str]:
     """Run a full AD directory sync by clicking "Sync Now" in the Duo admin UI.
 
     Duo's Admin API has no working full-sync endpoint here: the documented
@@ -4705,16 +4779,22 @@ def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
 
     _log = log or (lambda s: print(f"  [duo-sync] {s}"))
 
-    with contextlib.closing(_sq.connect(db_path)) as conn, conn:
-        conn.row_factory = _sq.Row
-        pod = conn.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
-        if not pod:
-            return False, f"POD {pod_id} not found"
-        m = _re.search(r"pseudoco-(\d+)", pod["scc_org"] or "")
-        if not m:
-            return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
-        oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
-                               (m.group(1),)).fetchone() or {})
+    # DUO-SCC mode: same arguments as duo_setup_external_directory.
+    if org_creds is not None:
+        _api = org_creds.get("admin_api") or {}
+        oc = {"duo_ikey": _api.get("ikey", ""), "duo_skey": _api.get("skey", ""),
+              "duo_host": _api.get("host", "")}
+    else:
+        with contextlib.closing(_sq.connect(db_path)) as conn, conn:
+            conn.row_factory = _sq.Row
+            pod = conn.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
+            if not pod:
+                return False, f"POD {pod_id} not found"
+            m = _re.search(r"pseudoco-(\d+)", pod["scc_org"] or "")
+            if not m:
+                return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
+            oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
+                                   (m.group(1),)).fetchone() or {})
     ikey, skey, host_api = (oc.get("duo_ikey", ""), oc.get("duo_skey", ""),
                             oc.get("duo_host", ""))
 
@@ -4728,7 +4808,10 @@ def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
 
     pw = br = None
     try:
-        pw, br, ctx, page = duo_passkey_login(pod_id, db_path, log=_log)
+        if admin_page is not None:
+            page, ctx = admin_page, admin_page.context
+        else:
+            pw, br, ctx, page = duo_passkey_login(pod_id, db_path, log=_log)
         host = page.url.split("/")[2]
         page.goto(f"https://{host}/users/directories?tab=directory-syncs",
                   wait_until="load", timeout=35_000)
@@ -4761,7 +4844,13 @@ def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
             if (!b) return '';
             return b.disabled ? 'disabled' : 'ready';
         }""")
-        _state = ui_wait.wait_for(page, "the 'Sync Now' button", _sync_now_probe, log=_log)
+        # wait_for returns on the first TRUTHY probe, and 'disabled' is truthy:
+        # polling the raw probe returned on the first read of a button that was
+        # only briefly disabled (e.g. the first sync after Complete Setup, PseudoCo-510
+        # 2026-12-15) and then reported it as "stayed disabled for 90s". Wait for
+        # 'ready' only; tell disabled from absent after the wait.
+        _sync_now_ready = lambda: "ready" if _sync_now_probe() == "ready" else ""
+        _state = ui_wait.wait_for(page, "the 'Sync Now' button", _sync_now_ready, log=_log)
 
         if not _state:
             # A skeleton stuck for the whole 90s settle window has resolved on
@@ -4773,9 +4862,13 @@ def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
                 page.reload(wait_until="load", timeout=35_000)
             except Exception as e:
                 _log(f"reload failed: {type(e).__name__}: {e}")
-            _state = ui_wait.wait_for(page, "the 'Sync Now' button", _sync_now_probe, log=_log)
+            _state = ui_wait.wait_for(page, "the 'Sync Now' button", _sync_now_ready, log=_log)
 
         if _state != "ready":
+            try:
+                _state = _sync_now_probe()
+            except Exception:
+                _state = ""
             if _state == "disabled":
                 return False, ("'Sync Now' is present but stayed disabled for "
                                f"{ui_wait.SETTLE_TIMEOUT}s — the directory connection "
@@ -4819,7 +4912,8 @@ def duo_sync_now(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
             pass
 
 
-def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
+def duo_setup_external_directory(pod_id: str, db_path: str, log=None, *,
+                                 admin_page=None, org_creds: dict = None) -> tuple[bool, str]:
     """Automate lab guide section 2 part 1: the AD External Directory that syncs users.
 
     This is a DIFFERENT Duo object from the SSO External Authentication Source
@@ -4835,6 +4929,13 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
     Flow: Users -> External Directories -> Add -> Active Directory -> Add new
     connection -> capture keys -> write [cloud] to AD1 -> restart proxy -> fill
     DC/port/baseDN -> Save -> Test -> groups -> attributes -> Complete Setup.
+
+    DUO-SCC mode (persistent Duo inside a PseudoCo SCC org): pass
+    ``admin_page`` (a Duo Admin Panel page already opened through SCC SSO) and
+    ``org_creds`` ({"org", "admin_api": {ikey, skey, host}, optional
+    "authproxy_sso_cfg"}). Then nothing is read from org_credentials -- that
+    row holds session-scoped iDAC-era keys -- no passkey login happens, and any
+    [sso] stanza already on AD1 is replaced (it belongs to another Duo org).
     """
     import re as _re
     import sqlite3 as _sq
@@ -4843,24 +4944,37 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
     AD_GROUPS = ("IoT", "MAIN", "PROD")
     CFG = r"C:\Program Files\Duo Security Authentication Proxy\conf\authproxy.cfg"
 
-    with contextlib.closing(_sq.connect(db_path)) as conn, conn:
-        conn.row_factory = _sq.Row
-        pod = conn.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
-        if not pod:
-            return False, f"POD {pod_id} not found"
-        m = _re.search(r"pseudoco-(\d+)", pod["scc_org"] or "")
-        if not m:
-            return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
-        org_num = m.group(1)
-        _oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
-                                (org_num,)).fetchone() or {})
+    if org_creds is not None:
+        org_num = str(org_creds.get("org", ""))
+        _api = org_creds.get("admin_api") or {}
+        _oc = {"duo_ikey": _api.get("ikey", ""), "duo_skey": _api.get("skey", ""),
+               "duo_host": _api.get("host", "")}
+    else:
+        _owned = _duo_scc_owner(pod_id, db_path)
+        if _owned:
+            _log(f"✗ refused: {_owned}")
+            return False, f"refused: {_owned}"
+        with contextlib.closing(_sq.connect(db_path)) as conn, conn:
+            conn.row_factory = _sq.Row
+            pod = conn.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
+            if not pod:
+                return False, f"POD {pod_id} not found"
+            m = _re.search(r"pseudoco-(\d+)", pod["scc_org"] or "")
+            if not m:
+                return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
+            org_num = m.group(1)
+            _oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
+                                    (org_num,)).fetchone() or {})
     oc_ikey = _oc.get("duo_ikey", "")
     oc_skey = _oc.get("duo_skey", "")
     oc_host = _oc.get("duo_host", "")
 
     pw = br = None
     try:
-        pw, br, ctx, page = duo_passkey_login(pod_id, db_path, log=_log)
+        if admin_page is not None:
+            page, ctx = admin_page, admin_page.context
+        else:
+            pw, br, ctx, page = duo_passkey_login(pod_id, db_path, log=_log)
         host = page.url.split("/")[2]
 
         # ── Reuse an existing AD connection if one is already present ─────────
@@ -4962,7 +5076,14 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
             rest = _re.sub(r"\[cloud\].*?(?=^\[|\Z)", "", cur, flags=_re.S | _re.M).strip()
             # Preserve the SSO stanza — the enrollment step needs its rikey, and
             # an earlier merge dropped it.
-            if "[sso]" not in rest:
+            if org_creds is not None:
+                rest = _re.sub(r"\[sso\].*?(?=^\[|\Z)", "", rest,
+                               flags=_re.S | _re.M).strip()
+                sso = (org_creds.get("authproxy_sso_cfg") or "").strip()
+                if sso:
+                    rest = (rest + "\n\n" + sso).strip()
+                    _log("[sso] stanza taken from the org's stored config")
+            elif "[sso]" not in rest:
                 with contextlib.closing(_sq.connect(db_path)) as c2, c2:
                     c2.row_factory = _sq.Row
                     row = c2.execute("SELECT authproxy_sso_cfg FROM org_credentials "
@@ -5044,6 +5165,7 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
         page.goto(f"https://{host}/users/directories?tab=directory-syncs",
                   wait_until="load", timeout=35_000)
         page.wait_for_timeout(4_000)
+        done, picked = "not reached", {}   # set below; reported even when no sync link is found
         href = page.evaluate(r"""() => {
             const a = Array.from(document.querySelectorAll('a'))
                 .find(x => /\/users\/directorysync\/[A-Z0-9]{20}$/.test(x.getAttribute('href') || ''));
@@ -5122,11 +5244,18 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
                             "email_attribute")
             opened = False
             for want in AD_GROUPS:
+                # Newer Duo pages (SCC-enabled Duo, PseudoCo-510 2026-12-15) render the
+                # chip as <span class="Select-value-label" aria-selected="true">IoT
+                # <span class="Select-aria-only">&nbsp;</span></span>: not a leaf and
+                # no "×" in it, so the leaf test alone never saw it.
                 already = page.evaluate("""(w) => {
                     const t = w.toLowerCase();
+                    const norm = s => (s || '').replace(/\u00a0/g, ' ').trim().toLowerCase();
                     return Array.from(document.querySelectorAll('*'))
                         .some(e => e.children.length === 0 &&
-                              (e.textContent||'').trim().toLowerCase() === '×' + t);
+                              (e.textContent||'').trim().toLowerCase() === '×' + t) ||
+                        Array.from(document.querySelectorAll('.Select-value-label[aria-selected="true"]'))
+                        .some(e => norm(e.textContent) === t);
                 }""", want)
                 if already:
                     picked_names.append(want)
@@ -5229,6 +5358,12 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
             }""")
             _log(f"Complete Setup: {done}")
             page.wait_for_timeout(10_000)
+            # Complete Setup exists only during the first-run wizard; Duo shows
+            # "Sync Now" only after it. Absent + Sync Now present = completed earlier
+            # (a reused connector).
+            if done == "absent" and page.evaluate("""() => Array.from(document.querySelectorAll('button'))
+                    .some(x => /^sync now$/i.test((x.innerText || '').trim()))"""):
+                done = "already complete"
 
         # Report what actually happened. Claiming the groups were selected when
         # the picker matched nothing would repeat the ad_sync false-green bug:
@@ -5237,8 +5372,9 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None) -> tuple[b
         groups_ok = bool(picked.get("picked")) if href else False
         detail = (f"AD directory sync Connected (ikey={ikey}, dc={AD_DC_IP}, "
                   f"dirkey={dirkey or 'n/a'})")
-        if groups_ok and done == "clicked":
-            return True, f"{detail} — groups {picked['picked']} selected, setup completed"
+        if groups_ok and done in ("clicked", "already complete"):
+            return True, (f"{detail} — groups {picked['picked']} selected, setup "
+                          f"{'completed' if done == 'clicked' else 'already complete'}")
         return False, (f"{detail} — but NO groups selected (picker matched none) and "
                        f"Complete Setup is {done}; the sync has no scope so no users "
                        f"will import. Add {'/'.join(AD_GROUPS)} in the Duo UI.")
@@ -5784,7 +5920,11 @@ def duo_passkey_login(pod_id: str, db_path: str, log=None):
 
     Returns (playwright, browser, ctx, page) — the caller must close them and is
     responsible for persisting the updated signCount via duo_passkey_save_hwm().
+    In DUO-SCC org mode: the automator's sign-in instead (same return shape, no passkey).
     """
+    _om = _org_mode(pod_id)
+    if _om:
+        return _om.duo_login(log or (lambda m: None))
     import json as _json
     import re as _re
     import sqlite3 as _sq
@@ -6146,6 +6286,10 @@ def duo_saml_full_setup(pod_id: str, db_path: str,
     import re as _re5
 
     _log = log or (lambda s: print(f"     [duo-saml] {s}"))
+    _owned = _duo_scc_owner(pod_id, db_path)  # same DUO-SCC guard as duo_run_card
+    if _owned:
+        _log(f"✗ refused: {_owned}")
+        return False, f"refused: {_owned}"
 
     # This is the one Duo entry point that does NOT go through duo_run_card —
     # the /api/duo/saml-setup button calls it directly — so the new-session check
@@ -8049,6 +8193,10 @@ def duo_push_authproxy_config(
     import re as _re4
 
     _log = log or (lambda s: print(f"     [authproxy-push] {s}"))
+    _owned = _duo_scc_owner(pod_id, db_path)
+    if _owned:
+        _log(f"✗ refused: {_owned}")
+        return False, f"refused: {_owned}"
 
     # ── 1. Load credentials from DB ──────────────────────────────────────────
     _log("loading credentials from DB ...")
@@ -8178,6 +8326,10 @@ def duo_authproxy_enroll_and_update(
     """
     import sqlite3 as _sq, re as _re
     _log = log or (lambda s: print(f"     [authproxy-enroll] {s}"))
+    _owned = _duo_scc_owner(pod_id, db_path)
+    if _owned:
+        _log(f"✗ refused: {_owned}")
+        return False, f"refused: {_owned}"
 
     # ── 1. Load creds from DB ──────────────────────────────────────────────────
     try:
@@ -9633,6 +9785,7 @@ def sa_live_duo_directory(pod_id: str, db_path: str, log=None) -> tuple:
         m = _re.search(r"pseudoco-(\d+)", (pod["scc_org"] if pod else "") or "")
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (m.group(1),)).fetchone() or {}) if m else {}
+        oc = _oc_for(pod_id, oc)
     idac = read_idac_url_from_session(pod_id, log=_log) or (oc.get("idac_url") or "").strip()
     sa_org = (oc.get("sa_org_id") or "").strip()
     if not (idac and sa_org):
@@ -9849,6 +10002,7 @@ def duo_setup_saml_sso(pod_id: str, db_path: str, log=None) -> tuple[bool, str]:
             return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (m.group(1),)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     # See sa_generate_scim_token_ui for why the live session's URL is
     # preferred over the stored one (2026-09-27 fix).
@@ -10016,6 +10170,7 @@ def duo_disable_lab_mfa(pod_id: str, db_path: str, log=None) -> tuple[bool, str]
             return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (m.group(1),)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     host = (oc.get("duo_admin_host") or "").strip()
     if not host:
@@ -10187,6 +10342,7 @@ def duo_configure_sso_auth_source(pod_id: str, db_path: str, log=None) -> tuple[
             return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (m.group(1),)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     host = (oc.get("duo_admin_host") or "").strip()
     if not host:
@@ -10450,6 +10606,10 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
     import time as _t
 
     _log = log or (lambda s: print(f"  [duo-sso-proxy] {s}"))
+    _owned = _duo_scc_owner(pod_id, db_path)
+    if _owned:
+        _log(f"✗ refused: {_owned}")
+        return False, f"refused: {_owned}"
 
     with contextlib.closing(_sq.connect(db_path)) as conn, conn:
         conn.row_factory = _sq.Row
@@ -10462,6 +10622,7 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
         org_num = m.group(1)
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (org_num,)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     host = (oc.get("duo_admin_host") or "").strip()
     if not host:
@@ -10487,7 +10648,9 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
 
         # Every enrolment adds another proxy record, so stop early when one is
         # already connected — otherwise a re-run of the card litters the source.
-        if page.evaluate("""() => Array.from(document.querySelectorAll('tr'))
+        # DUO-SCC's org outlives PODs: a "connected" row may be an earlier POD's
+        # proxy, so org mode always enrols this POD's AD1.
+        if not _org_mode(pod_id) and page.evaluate("""() => Array.from(document.querySelectorAll('tr'))
                 .some(r => /connected to duo/i.test(r.innerText||'') &&
                            !/not connected/i.test(r.innerText||''))"""):
             _log("an Authentication Proxy is already connected to Duo SSO")
@@ -10555,15 +10718,16 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
         except Exception as e:
             _log(f"browser cleanup: {type(e).__name__}")
 
-    m = _re.search(r'"([^"]+\.exe)"\s*(.+)$', cmd, _re.S)
-    if not m:
-        return False, f"could not parse the enrollment command: {cmd[:90]!r}"
-    exe = m.group(1)
     # The blob wraps across lines in the DOM, and contains characters
     # PowerShell treats specially — rejoin it and pass it as a quoted arg
     # rather than pasting the rendered line verbatim.
-    code = _re.sub(r"\s+", "", m.group(2))
+    exe, code = parse_sso_enrollment_command(cmd)
+    if not exe:
+        return False, f"could not parse the enrollment command ({code})"
     _log(f"enrollment code minted ({len(code)} chars)")
+    if not sso_enrollment_code_looks_valid(code):
+        _log(f"WARN: enrollment code is not standard base64 ({len(code)} chars) — trying it anyway; "
+             f"the EXE's answer decides")
 
     # ── apply it on AD1 ──
     try:
@@ -10588,11 +10752,10 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
             if not ok_w:
                 return False, f"could not add the [sso] stanza to authproxy.cfg: {msg_w}"
             _log("[sso] stanza written to authproxy.cfg")
-            with contextlib.closing(_sq.connect(db_path)) as conn, conn:
-                conn.execute(
-                    "UPDATE org_credentials SET authproxy_sso_cfg=?, "
-                    "updated_at=datetime('now') WHERE org_number=?",
-                    (sso_cfg.strip(), org_num))
+            _oc_save(pod_id, db_path, org_num,
+                     "UPDATE org_credentials SET authproxy_sso_cfg=?, "
+                     "updated_at=datetime('now') WHERE org_number=?",
+                     (sso_cfg.strip(), org_num), authproxy_sso_cfg=sso_cfg.strip())
         else:
             _log("WARN: no [sso] stanza captured — enrollment may not start the module")
 
@@ -10600,6 +10763,10 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
         if err:
             return False, f"enrollment command failed on AD1: {err[:200]}"
         _log(f"enrollment applied: {out[:120] or 'no output'}")
+        if re.search(r"incorrect padding|error|invalid|failed", out, re.I):
+            # The EXE reports a bad code on stdout ("Incorrect padding") with an
+            # empty stderr, so no stderr is not success. Seen 2026-12-16.
+            return False, f"enrollment command rejected the code on AD1: {out[:160]}"
 
         ps("Restart-Service DuoAuthProxy -Force")
         _t.sleep(50)
@@ -10611,6 +10778,13 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
             bad = [ln for ln in tail.splitlines() if "40112" in ln]
             return False, ("proxy still cannot reach Duo SSO: "
                            + (bad[0].strip()[:160] if bad else "rotate failed"))
+        # A rejected enrollment shows as 401 "Invalid signature" right after the
+        # restart. Only trusted when the restart's own marker is in the window,
+        # so older lines can never decide it (see the scroll-out note below).
+        if "CloudSSO Connector Module" in tail and "Invalid signature in request credentials" in \
+                tail.rsplit("CloudSSO Connector Module", 1)[1]:
+            return False, ("Duo SSO rejects the proxy's [sso] keys (401 Invalid signature): the "
+                           "enrollment did not take — re-run this step for a fresh code")
         # Do NOT decide this from a log tail. "CloudSSO Connector Module" is
         # printed once at startup, and the proxy logs a directory-sync poll
         # every ~40s, so it scrolls out of an 80-line window and the step fails
@@ -10636,6 +10810,37 @@ def duo_enroll_sso_authproxy(pod_id: str, db_path: str, log=None) -> tuple[bool,
         return True, "Authentication Proxy connected to Duo Single Sign-On"
     except Exception as e:
         return False, f"AD1 step failed: {type(e).__name__}: {e}"
+
+
+def parse_sso_enrollment_command(cmd: str) -> tuple:
+    """(exe, code) from Duo's "Generate command" text, or ("", reason).
+
+    Since 2026-12 Duo renders a cmd.exe line:
+        "C:\\...\\authproxy_update_sso_enrollment_code.exe" <code> & net stop DuoAuthProxy & net start DuoAuthProxy
+    The code is the single base64 token after the exe. Taking everything after
+    the exe glued the net stop/start onto it and the EXE answered "Incorrect
+    padding" while the step still reported success (POD-18, 2026-12-16).
+    """
+    m = re.search(r'"([^"]+\.exe)"\s*(.*)$', cmd or "", re.S)
+    if not m:
+        return "", "no quoted .exe in the command"
+    rest = m.group(2).split("&")[0]               # drop "& net stop ... & net start ..."
+    code = re.sub(r"\s+", "", rest).strip('"')    # the blob may wrap across lines
+    if not code:
+        return "", "no code after the .exe"
+    return m.group(1), code
+
+
+def sso_enrollment_code_looks_valid(code: str) -> bool:
+    """Standard base64, as Duo's codes have been. Advisory only: a mismatch is logged, and the EXE's own
+    answer (checked after running it) decides, so an unexpected-but-valid format is still tried."""
+    import base64 as _b64
+    import binascii as _ba
+    try:
+        _b64.b64decode(code, validate=True)
+        return True
+    except (_ba.Error, ValueError):
+        return False
 
 
 def _pick_sso_test_user(duo_users: list, sa_usernames: list) -> str:
@@ -10747,6 +10952,7 @@ def duo_test_sso_login(pod_id: str, db_path: str, username: str = "",
             return False, f"cannot derive org number from scc_org={pod['scc_org']!r}"
         oc = dict(conn.execute("SELECT * FROM org_credentials WHERE org_number=?",
                                (m.group(1),)).fetchone() or {})
+        oc = _oc_for(pod_id, oc)
 
     # See sa_generate_scim_token_ui for why the live session's URL is
     # preferred over the stored one (2026-09-27 fix).
@@ -10854,8 +11060,13 @@ def duo_test_sso_login(pod_id: str, db_path: str, username: str = "",
                 t.mouse.click(hit["x"], hit["y"])
             sso = info.value
             sso.wait_for_load_state("load", timeout=30_000)
-            sso.wait_for_timeout(6_000)
-
+            # Poll: the email_first page can take well over the old flat 6s to
+            # render its input (POD-18, 2026-12-16), and one look reported a
+            # healthy flow as "unexpected first page".
+            for _ in range(15):
+                sso.wait_for_timeout(2_000)
+                if sso.locator("input[type=email]").count():
+                    break
             if sso.locator("input[type=email]").count() == 0:
                 return False, f"unexpected first page in the SSO flow: {sso.url[:90]}"
             sso.locator("input[type=email]").first.fill(username)
@@ -12059,6 +12270,14 @@ def duo_run_card(
     # a failed step strands a container for up to the 15 minutes its `sleep 900`
     # runs -- across 30 PODs that is a lot of stray containers, and a "started"
     # with no matching "removed" in the log reads like a hang.
+    # Never on a POD whose org DUO-SCC has bound to it: duo_refresh_session_scope
+    # would bootstrap a session Duo and push a new authproxy.cfg over the
+    # persistent org's (PseudoCo-510 / POD-18, 2026-12-15).
+    _owned = _duo_scc_owner(pod_id, db_path)
+    if _owned:
+        _log(f"✗ refused: {_owned}")
+        return False, f"refused: {_owned}"
+
     winrm_sweep_stale(pod_id, _log)
     duo_ensure_table(db_path)
 

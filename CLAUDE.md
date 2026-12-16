@@ -46,6 +46,10 @@ Never write a credential into this file, a commit message, or a log line.
 - `onboard_router.py` — SD-WAN router phases (steps 2–13) + switch/router upgrade logic
 - `ise_integrations.py` — 5 ISE steps (pxGrid, SCC, deactivate/reactivate, cdFMC, SGT verify)
 - `duo_automation.py` — Duo card steps, authproxy push via WinRM, SCIM
+- `duo_scc.py` — 🔐 DUO-SCC tab: the persistent Duo enabled inside a PseudoCo SCC org (One Lab), bound per
+  session to one POD's AD. Keys only in `~/.one_lab_automator/duo/<org>.json` (600), never `org_credentials`;
+  the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
+  `one_lab_proctor/sso/automator_login.py --form`, Mac only). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines
 - `cloud_fabric.py` — Cloud Fabric tab (Meraki-managed EVPN): public Meraki API for prep/underlay;
   Dashboard session (iDAC Meraki tile) for Organization → Fabric and ISE admin-UI API for the
@@ -231,6 +235,26 @@ org. The fix is WinRM on the jump host, then re-run from step 0.
 - The symptom was `saml_scim_config: provisioning wizard did not open`, followed by
   knock-on failures: `sso_saml` "duo_saml_app_ikey not set" or "no Duo-NNNNN directory",
   and `sso_test` "SSO row 'DuoSSO' not listed".
+
+### DUO-SCC vs the Duo card
+Never both on one POD: each points AD1's Auth Proxy at its own Duo. Every legacy function that rewrites AD1 for a
+POD (`duo_run_card`, `duo_saml_full_setup`, `duo_push_authproxy_config`, both enroll functions, legacy-mode
+`duo_setup_external_directory`) refuses a POD whose org json has `bound_pod` = that POD (`_duo_scc_owner`); the DUO-SCC run refuses a POD with
+the duo card selected or running. `duo_setup_external_directory` and `duo_sync_now` take `admin_page=` +
+`org_creds=` for DUO-SCC (no passkey login, no org_credentials read). A direct goto to security.cisco.com lands
+on Security Cloud Sign On; enter SCC through the CC top bar, and wait for `https://security.cisco.com/`, not
+`sign-on.security.cisco.com`.
+- **Org mode.** The SSO steps (`sa_scim`, `sso_saml`, `sso_authsource`, `mfa_policy`, `sso_test`) call the duo card's own
+  functions inside `duo_automation.org_mode(duo_scc.OrgCtx(...))`. Per thread and per POD it swaps three things:
+  the `org_credentials` row they read (`_oc_for`) becomes the org json, `duo_passkey_login` / `_scc_open_session`
+  become the automator's sign-in, and their writes (`_oc_save`) go to the org json. A new reused function needs
+  `oc = _oc_for(pod_id, oc)` after its read and `_oc_save(...)` for each write, or it will use the stale DB row.
+  Close the card's own browser first: two sync Playwrights on one thread fail.
+- Run modes `+ DUO-SCC` and `+ DUO-SCC + ISE` (`run_addons` `duoscc`); `_clean_addons` refuses duo + duoscc.
+
+### `ui_wait.wait_for` returns on the first truthy probe
+A probe that returns `'disabled'` ends the wait at once. Wait for the ready value only and classify after the
+wait (fixed in `duo_sync_now`, 2026-12-15: it reported "stayed disabled for 90s" after one read).
 
 ### Duo DOM: never use `input[type=text]`
 Duo renders inputs with **no `type` attribute**, so the CSS attribute selector

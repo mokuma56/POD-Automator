@@ -268,7 +268,7 @@ def _migrate():
     # and had exactly one reference in the repo — this line, which created it.
     # Never populated in any org.
     # Which optional cards were requested for a POD when it was launched:
-    # '' | 'duo' | 'ise' | 'duo,ise'. Recorded per POD so the combined view and
+    # '' | 'duo' | 'ise' | 'duo,ise' | 'duoscc' | 'duoscc,ise' (never duo+duoscc). Recorded per POD so the combined view and
     # the readiness check judge a POD against what was ASKED FOR. A boolean
     # cannot tell "Duo was not wanted" apart from "Duo did not finish", and that
     # distinction is what keeps the Ready column meaningful — most PODs run the
@@ -718,6 +718,19 @@ def api_failures():
         conn.close()
 
 
+RUN_ADDONS = ("duo", "duoscc", "ise")   # execution order after the pipeline
+_ADDON_TITLE = {"duo": "DUO", "duoscc": "DUO-SCC", "ise": "ISE"}
+
+
+def _clean_addons(raw) -> list:
+    """Known add-ons only, in execution order. duo and duoscc both point AD1's Auth Proxy
+    at their own Duo, so asking for both is refused (ValueError), never silently resolved."""
+    wanted = [a for a in RUN_ADDONS if a in (raw or [])]
+    if "duo" in wanted and "duoscc" in wanted:
+        raise ValueError("Duo and DUO-SCC cannot both run on one POD")
+    return wanted
+
+
 def _addon_progress(conn, pod_id: str, run_addons: str) -> dict:
     """Step counts for the optional cards this POD was launched with.
 
@@ -732,6 +745,7 @@ def _addon_progress(conn, pod_id: str, run_addons: str) -> dict:
     running = ""
     for key, table, mod_name, attr in (
         ("duo", "duo_steps", "duo_automation", "DUO_CARD_STEPS"),
+        ("duoscc", "duo_scc_steps", "duo_scc", "DUO_SCC_STEPS"),
         ("ise", "ise_steps", "ise_integrations", "ISE_STEPS"),
     ):
         if key not in addons:
@@ -863,8 +877,19 @@ def api_pods():
         p["run_addons"] = ",".join(_addons)
         p["wants_duo"] = "duo" in _addons
         p["wants_ise"] = "ise" in _addons
+        p["wants_duoscc"] = "duoscc" in _addons
+        if p["wants_duoscc"]:
+            try:
+                import duo_scc as _ds_ok
+                _dsr = {r["step_name"]: r["status"] for r in conn.execute(
+                    "SELECT step_name, status FROM duo_scc_steps WHERE pod_id=?", (p["pod_id"],))}
+                p["duoscc_configured"] = "yes" if all(
+                    _dsr.get(k) in ("completed", "skipped") for k in _ds_ok.DUO_SCC_STEPS) else ""
+            except (sqlite3.Error, ImportError):
+                p["duoscc_configured"] = ""
         p["addons_ok"] = (
             (not p["wants_duo"] or p.get("duo_configured") == "yes")
+            and (not p["wants_duoscc"] or p.get("duoscc_configured") == "yes")
             and (not p["wants_ise"] or p.get("ise_configured") == "yes")
         )
 
@@ -1025,7 +1050,7 @@ def api_pipeline_summary():
             "SELECT pod_id, step_name, status, result, started_at, completed_at "
             "FROM pipeline_steps").fetchall()
         addon_rows = {}
-        for _t in ("duo_steps", "ise_steps"):
+        for _t in ("duo_steps", "duo_scc_steps", "ise_steps"):
             addon_rows[_t] = {}
             try:
                 for _r in conn.execute(f"SELECT pod_id, step_name, status, result FROM {_t}"):
@@ -1086,6 +1111,7 @@ def api_pipeline_summary():
         addons = [a for a in ((p.get("run_addons") or "").split(",")) if a]
         for key, table, mod_name, attr, label in (
             ("duo", "duo_steps", "duo_automation", "DUO_CARD_STEPS", "duo"),
+            ("duoscc", "duo_scc_steps", "duo_scc", "DUO_SCC_STEPS", "duo-scc"),
             ("ise", "ise_steps", "ise_integrations", "ISE_STEPS", "ise"),
         ):
             if key not in addons:
@@ -1156,6 +1182,15 @@ def api_pipeline_full(pod_id):
                 order, labels = [], {}
             phases.append({"key": "duo", "title": "Duo / Secure Access",
                            "steps": _rows("duo_steps"), "order": order, "labels": labels})
+        if "duoscc" in addons:
+            try:
+                import duo_scc as _ds
+                order = list(_ds.DUO_SCC_STEPS)
+                labels = dict(_ds.DUO_SCC_LABELS)
+            except Exception:
+                order, labels = [], {}
+            phases.append({"key": "duoscc", "title": "DUO-SCC",
+                           "steps": _rows("duo_scc_steps"), "order": order, "labels": labels})
         if "ise" in addons:
             try:
                 import ise_integrations as _ii
@@ -1174,7 +1209,10 @@ def api_pipeline_full(pod_id):
 def api_set_run_addons(pod_id):
     """Record which optional cards a POD should run alongside the pipeline."""
     data = request.get_json(silent=True) or {}
-    wanted = [a for a in ("duo", "ise") if a in (data.get("addons") or [])]
+    try:
+        wanted = _clean_addons(data.get("addons"))
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
     conn = _db()
     try:
         conn.execute("UPDATE pods SET run_addons=? WHERE pod_id=?",
@@ -2716,7 +2754,8 @@ def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
     the run proceed, where an unreachable required host stops it.
     """
     _l = log_fn or (lambda m: log(pod_id, f"[preflight] {m}"))
-    wanted = [ph for ph in ("pipeline", "duo", "ise") if ph in (phases or [])]
+    _ph = ["duo" if ph == "duoscc" else ph for ph in (phases or [])]  # same AD1/jump host needs
+    wanted = [ph for ph in ("pipeline", "duo", "ise") if ph in _ph]
     targets, required, seen = [], set(), set()
     for ph in wanted:
         spec = PREFLIGHT_TARGETS.get(ph) or {}
@@ -3601,6 +3640,7 @@ def api_step_timings():
     out = {}
     conn = _db()
     for table, key in (("pipeline_steps", "pipeline"), ("duo_steps", "duo"),
+                       ("duo_scc_steps", "duoscc"),
                        ("ise_steps", "ise"), ("scc_checklist", "scc")):
         durs = {}
         try:
@@ -3694,6 +3734,100 @@ def api_duo_reset(pod_id):
     c.execute("DELETE FROM duo_steps WHERE pod_id=?", (pod_id,))
     c.commit(); c.close()
     return jsonify({"status": "ok", "message": f"Duo state cleared for {pod_id}"})
+
+
+# ── DUO-SCC Card API (persistent Duo inside the PseudoCo SCC org; duo_scc.py) ──
+
+_DUO_SCC_INFLIGHT = set()
+
+
+@app.route("/api/duo-scc/status/<pod_id>")
+def api_duo_scc_status(pod_id):
+    """DUO-SCC step rows plus which org/POD binding the org keys file records (never the keys)."""
+    import duo_scc as _ds
+    db_path = str(DB_PATH)
+    steps = _ds.get_steps(pod_id, db_path)
+    info = {"org": "", "bound_pod": "", "bound_at": "", "keys": False, "duo_conflict": ""}
+    try:
+        info["org"] = _ds.org_for_pod(pod_id, db_path)
+        oc = _ds.load_org(info["org"])
+        info.update(keys=True, bound_pod=oc.get("bound_pod", ""), bound_at=oc.get("bound_at", ""),
+                    admin_host=oc.get("admin_host", ""))
+    except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
+        info["problem"] = str(e)[:200]
+    info["duo_conflict"] = _ds.duo_card_conflict(pod_id, db_path)
+    return jsonify({"steps": steps, "info": info, "order": _ds.DUO_SCC_STEPS,
+                    "labels": _ds.DUO_SCC_LABELS, "running": pod_id in _DUO_SCC_INFLIGHT})
+
+
+@app.route("/api/duo-scc/run/<pod_id>", methods=["POST"])
+def api_duo_scc_run(pod_id):
+    """Bind the POD's PseudoCo org Duo to this POD (background thread, Duo slot)."""
+    import threading, duo_scc as _ds
+    db_path = str(DB_PATH)
+    _ds.ensure_table(db_path)
+    data = request.get_json(silent=True) or {}
+    try:
+        from_step = int(request.args.get("from_step", data.get("from_step", 0)))
+    except (TypeError, ValueError):
+        from_step = 0
+    why = _ds.duo_card_conflict(pod_id, db_path)
+    if why:
+        return jsonify({"status": "error", "message":
+                        f"refused: {why}. Never run duo and DUO-SCC on the same POD."}), 409
+    try:  # refuse before a thread starts when the POD or its org keys are missing
+        _ds.load_org(_ds.org_for_pod(pod_id, db_path))
+    except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
+        return jsonify({"status": "error", "message": f"DUO-SCC not set up for {pod_id}: {e}"}), 409
+    busy = _card_already_running(pod_id, "duo_scc_steps")
+    if busy or pod_id in _DUO_SCC_INFLIGHT:
+        return jsonify({"status": "error", "message":
+                        f"DUO-SCC is already running on {pod_id} (step {busy or '?'!r})."}), 409
+
+    def _run():
+        def _log_fn(msg):
+            log(pod_id, f"[duo-scc] {msg}")
+        try:
+            with _duo_slot(_log_fn):
+                ok, result = _ds.run_card(pod_id, db_path, from_step=from_step, log=_log_fn)
+            log(pod_id, f"[duo-scc] {'OK' if ok else 'FAILED'}: {result}")
+        except Exception as e:  # thread top level: record it on the card log, never die silently
+            log(pod_id, f"[duo-scc] exception: {type(e).__name__}: {e}")
+        finally:
+            _DUO_SCC_INFLIGHT.discard(pod_id)
+
+    _DUO_SCC_INFLIGHT.add(pod_id)
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"status": "started", "pod_id": pod_id, "from_step": from_step})
+
+
+@app.route("/api/duo-scc/logs/<pod_id>")
+def api_duo_scc_logs(pod_id):
+    """Incremental DUO-SCC log lines (?since=<id>)."""
+    try:
+        since = int(request.args.get("since", 0))
+    except (TypeError, ValueError):
+        since = 0
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT id, log_line, timestamp FROM pipeline_logs "
+            "WHERE pod_id=? AND id>? AND log_line LIKE '[duo-scc]%' ORDER BY id LIMIT 400",
+            (pod_id, since)).fetchall()
+    finally:
+        conn.close()
+    out = [dict(r) for r in rows]
+    return jsonify({"lines": out, "last_id": out[-1]["id"] if out else since})
+
+
+@app.route("/api/duo-scc/reset/<pod_id>", methods=["POST"])
+def api_duo_scc_reset(pod_id):
+    """Clear DUO-SCC step rows for a POD. The Duo org, its AD connection and the binding stay."""
+    import duo_scc as _ds
+    if pod_id in _DUO_SCC_INFLIGHT:
+        return jsonify({"status": "error", "message": "DUO-SCC is running; wait for it"}), 409
+    _ds.reset_steps(pod_id, str(DB_PATH))
+    return jsonify({"status": "ok", "message": f"DUO-SCC steps cleared for {pod_id}"})
 
 
 # ── ISE Integration Card API ──────────────────────────────────────────────────
@@ -11036,6 +11170,24 @@ def _run_full_automation(pod_id: str, addons: list, skip_preflight: bool = False
                      f"(all Chromium on this host, so with N concurrent this is "
                      f"the combined figure)")
 
+    if "duoscc" in addons:
+        # Host-side Playwright like the duo card: same slot, same cap.
+        if pod_id in _DUO_SCC_INFLIGHT:
+            _log("DUO-SCC skipped: already running on this POD from its tab")
+        else:
+            _DUO_SCC_INFLIGHT.add(pod_id)
+            try:
+                with _duo_slot(_log):
+                    _log("DUO-SCC card starting")
+                    import duo_scc as _ds
+                    s_ok, s_msg = _ds.run_card(pod_id, str(DB_PATH), from_step=0,
+                                               log=lambda m: log(pod_id, f"[duo-scc] {m}"))
+                    _log(f"DUO-SCC {'OK' if s_ok else 'FAILED'}: {s_msg}")
+            except Exception as e:  # thread top level: log it, keep going to ISE
+                _log(f"DUO-SCC exception: {type(e).__name__}: {e}")
+            finally:
+                _DUO_SCC_INFLIGHT.discard(pod_id)
+
     if "ise" in addons:
         # Partly container-side, but NOT free of host browsers: steps 2, 4 and 5
         # call _host_scc_integrate / _host_cdfmc_integrate / _host_sgt_verify,
@@ -11080,20 +11232,35 @@ def api_run_pod_full(pod_id):
     """
     data = request.get_json(silent=True) or {}
     if "addons" in data:
-        addons = [a for a in ("duo", "ise") if a in (data.get("addons") or [])]
-        conn = _db()
         try:
-            conn.execute("UPDATE pods SET run_addons=? WHERE pod_id=?",
-                         (",".join(addons), pod_id))
-            conn.commit()
-        finally:
-            conn.close()
+            addons = _clean_addons(data.get("addons"))
+        except ValueError as e:
+            return jsonify({"status": "error", "message": str(e)}), 400
     else:
         conn = _db()
         try:
             row = conn.execute("SELECT run_addons FROM pods WHERE pod_id=?",
                                (pod_id,)).fetchone()
             addons = [a for a in ((row["run_addons"] if row else "") or "").split(",") if a]
+        finally:
+            conn.close()
+
+    if "duoscc" in addons:
+        import duo_scc as _ds
+        _why = _ds.duo_card_conflict(pod_id, str(DB_PATH))
+        try:
+            _ds.load_org(_ds.org_for_pod(pod_id, str(DB_PATH)))
+        except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
+            _why = _why or f"DUO-SCC not set up for {pod_id}: {e}"
+        if _why:
+            return jsonify({"status": "error", "message": _why}), 409
+
+    if "addons" in data:   # record only a selection that was accepted
+        conn = _db()
+        try:
+            conn.execute("UPDATE pods SET run_addons=? WHERE pod_id=?",
+                         (",".join(addons), pod_id))
+            conn.commit()
         finally:
             conn.close()
 
@@ -11115,7 +11282,7 @@ def api_run_pod_full(pod_id):
     return jsonify({"status": "ok", "pod_id": pod_id, "addons": addons,
                     "overridden": _skip,
                     "message": f"Started pipeline"
-                               + "".join(f" + {a.upper()}" for a in addons)
+                               + "".join(f" + {_ADDON_TITLE.get(a, a.upper())}" for a in addons)
                                + f" for {pod_id}"
                                + (" — pre-check OVERRIDDEN" if _skip else "")})
 
@@ -11798,6 +11965,8 @@ DASHBOARD_HTML = """
        <option value="duo">+ Duo</option>
        <option value="ise">+ ISE</option>
        <option value="duo,ise">+ Duo + ISE</option>
+       <option value="duoscc">+ DUO-SCC</option>
+       <option value="duoscc,ise">+ DUO-SCC + ISE</option>
      </select>
      <button class="btn-start-all" id="btn-run-all" onclick="runAllPods()" style="background:#7c3aed;color:#fff;">&#9654; Run All POD Automation</button>
       <button class="btn-start-all" id="btn-full-reset" onclick="fullReset()" style="background:#7f1d1d;border-color:#ef4444;color:#fca5a5;">&#9888; Full Reset</button>
@@ -11877,6 +12046,7 @@ DASHBOARD_HTML = """
        <button class="tab-btn" onclick="switchTab(this, 'ad')">AD Verify</button>
        <button class="tab-btn" onclick="switchTab(this, 'scc')">SCC Reset</button>
        <button class="tab-btn" onclick="switchTab(this, 'duo')">&#x1F512; Duo</button>
+       <button class="tab-btn" onclick="switchTab(this, 'duoscc')" title="Persistent Duo inside the PseudoCo SCC org (One Lab). Never on the same POD as the Duo card.">&#x1F510; DUO-SCC</button>
        <button class="tab-btn" onclick="switchTab(this, 'ise')">&#x1F4F6; ISE</button>
        <button class="tab-btn" onclick="switchTab(this, 'baseconfig')">&#8635; Base Config Reset</button>
        <button class="tab-btn" onclick="switchTab(this, 'upgrade')">Upgrade</button>
@@ -11973,6 +12143,16 @@ DASHBOARD_HTML = """
              </span>
            </div>
            <pre id="duo-log" style="background:#0d1117;border:1px solid #1c2733;border-radius:6px;padding:10px 12px;margin:0;max-height:260px;overflow:auto;font-size:11px;line-height:1.5;color:#9fb0c0;white-space:pre-wrap;word-break:break-word;"></pre>
+         </div>
+       </div>
+
+       <div class="tab-content" id="tab-duoscc">
+         <div id="duoscc-grid" style="padding:16px;min-height:220px;">
+           <div style="color:#667788;font-size:13px;">Select a POD to bind its PseudoCo org's persistent Duo</div>
+         </div>
+         <div id="duoscc-log-wrap" style="padding:0 16px 16px;display:none;">
+           <div style="font-size:12px;font-weight:600;color:#cdd6e0;margin-bottom:6px;">Live log</div>
+           <pre id="duoscc-log" style="background:#0d1117;border:1px solid #1c2733;border-radius:6px;padding:10px 12px;margin:0;max-height:260px;overflow:auto;font-size:11px;line-height:1.5;color:#9fb0c0;white-space:pre-wrap;word-break:break-word;"></pre>
          </div>
        </div>
 
@@ -12295,6 +12475,7 @@ async function load() {
      else if (tabName === 'cloudfabric') loadCloudFabricStatus(detailId);
      else if (tabName === 'faultlab')  loadFaultLab(detailId);
      else if (tabName === 'duo')       loadDuoStatus(detailId);
+     else if (tabName === 'duoscc')    loadDuoSccStatus(detailId);
      else if (tabName === 'ise')       loadIseStatus(detailId);
      else if (tabName === 'scc')       { if (!window._sccResetRunning) loadSccChecklist(detailId); }
      else if (tabName === 'baseconfig') loadBaseConfig(detailId);
@@ -12715,7 +12896,7 @@ async function renderPodSummary() {
     }
 
     const addons = p.run_addons ? ' <span style="color:#b39ddb">+' +
-      escHtml(p.run_addons.toUpperCase().replace(',', ' +')) + '</span>' : '';
+      escHtml(p.run_addons.toUpperCase().replace('DUOSCC', 'DUO-SCC').replace(',', ' +')) + '</span>' : '';
 
     // Same POD label as the full table: the AD-confirmed POD number on top and
     // the dashboard's own row id underneath. This view used to print the raw
@@ -13120,6 +13301,8 @@ function renderTable(pods) {
            <option value="duo"${(p.run_addons||'')==='duo'?' selected':''}>+ Duo</option>
            <option value="ise"${(p.run_addons||'')==='ise'?' selected':''}>+ ISE</option>
            <option value="duo,ise"${(p.run_addons||'')==='duo,ise'?' selected':''}>+ Duo + ISE</option>
+           <option value="duoscc"${(p.run_addons||'')==='duoscc'?' selected':''}>+ DUO-SCC</option>
+           <option value="duoscc,ise"${(p.run_addons||'')==='duoscc,ise'?' selected':''}>+ DUO-SCC + ISE</option>
          </select>
          <button class="btn-reconnect" onclick="runPod('${p.pod_id}')" style="background:#7c3aed;border-color:#7c3aed;color:#fff;">&#9654; Run Automation</button>
          <button class="btn-reconnect" onclick="resetPipeline('${p.pod_id}')" style="background:#b45309;border-color:#b45309;color:#fff;" title="Clear all pipeline steps and logs so the pipeline can be re-run">&#8635; Reset Pipeline</button>
@@ -13289,6 +13472,8 @@ async function saveRunAddons(sel) {
   }
 }
 
+function addonTitle(a) { return a === 'duoscc' ? 'DUO-SCC' : a.toUpperCase(); }
+
 function selectedAddons(podId) {
   const sel = document.querySelector('select.run-mode[data-pod="' + podId + '"]');
   const v = sel ? sel.value : '';
@@ -13300,7 +13485,7 @@ async function runPod(podId) {
   const addons = selectedAddons(podId);
   // Pipeline-only keeps the original endpoint untouched — the default path is
   // the one that runs most often and should not change behaviour.
-  const label = addons.length ? ' + ' + addons.map(a => a.toUpperCase()).join(' + ') : '';
+  const label = addons.length ? ' + ' + addons.map(addonTitle).join(' + ') : '';
   status.textContent = 'Running automation' + label + ' for ' + podId + '...';
   const post = (skip) => addons.length
     ? fetch('/api/run-pod-full/' + podId, {
@@ -13436,7 +13621,7 @@ async function runAllPods() {
     return;
   }
 
-  const label = addons.map(a => a.toUpperCase()).join(' + ');
+  const label = addons.map(addonTitle).join(' + ');
   const pods = (window._lastPods || []).map(p => p.pod_id);
   if (!pods.length) { status.textContent = 'No PODs loaded'; return; }
   if (!confirm('Run the pipeline + ' + label + ' on ' + pods.length + ' POD(s)?\\n\\n'
@@ -13451,10 +13636,19 @@ async function runAllPods() {
   const res = await Promise.all(pods.map(id => fetch('/api/run-pod-full/' + id, {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({addons})
-  }).then(r => ({id, blocked: r.status === 409})).catch(() => ({id, blocked: false}))));
+  }).then(async r => { let d = {}; try { d = await r.json(); } catch (e) {}
+      return {id, blocked: r.status === 409 && d.preflight === 'blocked',
+              refused: (r.status === 409 && d.preflight !== 'blocked') || r.status === 400 ? (d.message || 'refused') : ''}; })
+    .catch(() => ({id, blocked: false, refused: ''}))));
   const blocked = res.filter(x => x.blocked).map(x => x.id);
-  status.textContent = 'Started on ' + (pods.length - blocked.length) + ' POD(s) — Duo queues 5 at a time'
-    + (blocked.length ? ' · BLOCKED by pre-check: ' + blocked.join(', ') : '');
+  const refused = res.filter(x => x.refused);
+  status.textContent = 'Started on ' + (pods.length - blocked.length - refused.length) + ' POD(s) — Duo queues 5 at a time'
+    + (blocked.length ? ' · BLOCKED by pre-check: ' + blocked.join(', ') : '')
+    + (refused.length ? ' · NOT STARTED: ' + refused.map(x => x.id).join(', ') : '');
+  if (refused.length) {
+    alert('Not started on ' + refused.length + ' POD(s):\\n\\n'
+      + refused.map(x => x.id + ': ' + x.refused).join('\\n'));
+  }
   if (blocked.length) {
     alert('Not started — pre-check FAILED on ' + blocked.length + ' POD(s): '
       + blocked.join(', ') + '\\n\\nHover the red badge on each row for the reason. '
@@ -15314,6 +15508,7 @@ function switchTab(btn, name) {
 
   const podId = document.getElementById('detail-pod-id').dataset.podId;
   if (name === 'duo')        { if (podId) loadDuoStatus(podId); }
+  if (name === 'duoscc')     { if (podId) loadDuoSccStatus(podId); }
   if (name === 'ise')        { if (podId) loadIseStatus(podId); }
   if (name === 'scc')        { if (podId) loadSccChecklist(podId); }
   if (name === 'fabric')     { if (podId) loadFabricStatus(podId); }
@@ -16638,6 +16833,172 @@ function duoStarted(ts) {
   return isNaN(t) ? null : t;
 }
 const DUO_REFRESH_ONLY = new Set(['saml_scim_config']);  // skipped in refresh mode
+
+// ── DUO-SCC card (duo_scc.py): persistent Duo in the PseudoCo SCC org, bound per session ──
+async function loadDuoSccStatus(podId) {
+  if (window._duoSccPoller) { clearInterval(window._duoSccPoller); window._duoSccPoller = null; }
+  const grid = document.getElementById('duoscc-grid');
+  if (!podId || !grid) return;
+  const data = await (await fetch('/api/duo-scc/status/' + podId)).json();
+  renderDuoSccGrid(podId, data);
+  pollDuoSccLogs(podId);
+  const anyRunning = data.running || Object.values(data.steps || {}).some(s => (s||{}).status === 'running');
+  if (anyRunning) _duoSccStartPoller(podId);
+}
+
+function _duoSccStartPoller(podId) {
+  if (window._duoSccPoller) clearInterval(window._duoSccPoller);
+  let polls = 0;
+  window._duoSccPoller = setInterval(async () => {
+    polls++;
+    const data = await (await fetch('/api/duo-scc/status/' + podId)).json();
+    renderDuoSccGrid(podId, data);
+    pollDuoSccLogs(podId);
+    const anyRunning = data.running || Object.values(data.steps || {}).some(s => (s||{}).status === 'running');
+    if (!anyRunning || polls > 600) {   // a bind is ~5 min; 600 x 3 s = 30 min cap
+      clearInterval(window._duoSccPoller); window._duoSccPoller = null; pollDuoSccLogs(podId);
+    }
+  }, 3000);
+}
+
+async function pollDuoSccLogs(podId) {
+  const wrap = document.getElementById('duoscc-log-wrap');
+  const pre  = document.getElementById('duoscc-log');
+  if (!wrap || !pre) return;
+  if (window._duoSccLogPod !== podId) { window._duoSccLogPod = podId; window._duoSccLogSince = 0; pre.textContent = ''; }
+  if (window._duoSccLogBusy) return;   // two callers at once would append the same lines twice
+  window._duoSccLogBusy = true;
+  try {
+    const r = await fetch('/api/duo-scc/logs/' + podId + '?since=' + (window._duoSccLogSince || 0));
+    if (!r.ok) return;
+    const d = await r.json();
+    wrap.style.display = 'block';
+    if (d.lines && d.lines.length) {
+      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+      d.lines.forEach(l => {
+        const t = (l.timestamp || '').substring(11, 19);
+        pre.textContent += (t ? t + '  ' : '') + (l.log_line || '').replace('[duo-scc] ', '') + String.fromCharCode(10);
+      });
+      window._duoSccLogSince = d.last_id;
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+  } catch (e) { /* transient; next tick retries */ }
+  finally { window._duoSccLogBusy = false; }
+}
+
+// Fallback estimates (clean re-bind, POD-18 2026-12-16, ~17 min); measured medians from /api/step-timings win.
+const DUO_SCC_STEP_SECS = {
+  scope_check: 1, admin_access: 47, release_prev: 30, ad_connect: 110, ad_sync: 27,
+  sa_scim: 216, sso_saml: 135, sso_authsource: 272, mfa_policy: 125, sso_test: 90, verify: 25,
+};
+function renderDuoSccGrid(podId, data) {
+  const grid = document.getElementById('duoscc-grid');
+  if (!grid) return;
+  const steps = data.steps || {}, order = data.order || [], labels = data.labels || {}, info = data.info || {};
+  const total   = order.length;
+  const running = data.running || order.some(s => (steps[s]||{}).status === 'running');
+  const failed  = order.filter(s => (steps[s]||{}).status === 'failed').length;
+  const done    = order.filter(s => ['completed','skipped'].includes((steps[s]||{}).status)).length;
+  const pct     = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+  const barColor = failed ? '#ff4757' : running ? '#02c8ff' : done === total ? '#00e68a' : '#667788';
+  const labelText = failed  ? 'Failed — ' + failed + ' step(s) failed'
+                  : running ? 'Running — ' + done + '/' + total
+                  : done === total ? 'Bound'
+                  : done === 0    ? 'Not started'
+                  : 'Paused — ' + done + '/' + total;
+  const boundHere = info.bound_pod && info.bound_pod === podId;
+  const badge = boundHere
+    ? '<span style="background:#0d3a2a;color:#00e68a;font-size:10px;padding:2px 7px;border-radius:10px;margin-left:8px;">BOUND HERE</span>'
+    : info.bound_pod
+      ? '<span style="background:#3a2a0a;color:#ffb74d;font-size:10px;padding:2px 7px;border-radius:10px;margin-left:8px;">BOUND TO ' + escHtml(info.bound_pod) + '</span>'
+      : '';
+  let html = '';
+  // Header (same layout as the Duo card)
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">';
+  html += '<span style="font-size:14px;font-weight:600;color:#cdd6e0;">DUO-SCC / PseudoCo Duo' + badge + '</span>';
+  html += '<div style="display:flex;gap:8px;">';
+  html += '<button id="duoscc-run-btn" style="background:#02c8ff;color:#000;border:none;padding:6px 14px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;"' + (running || info.duo_conflict ? ' disabled' : '') + '>&#9654; Bind to this POD</button>';
+  html += '<button id="duoscc-reset-btn" style="background:#e74c3c;color:#fff;border:none;padding:6px 14px;border-radius:4px;cursor:pointer;font-size:12px;"' + (running ? ' disabled' : '') + '>&#8635; Clear steps</button>';
+  html += '</div></div>';
+  // Progress bar + time chip
+  html += '<div style="margin-bottom:14px;">';
+  html += '<div style="display:flex;justify-content:space-between;font-size:11px;color:#8899aa;margin-bottom:4px;">';
+  const _rows = order.map(n => Object.assign({name: n}, steps[n] || {}));
+  // Measured medians win; the fallback fills steps with no history yet (phase-2 steps).
+  window.STEP_SECS = window.STEP_SECS || {};
+  if (!window.STEP_SECS._duosccMerged) {
+    window.STEP_SECS.duoscc = Object.assign({}, DUO_SCC_STEP_SECS, window.STEP_SECS.duoscc || {});
+    window.STEP_SECS._duosccMerged = true;
+  }
+  html += '<span>' + labelText + cardTimeChip(_rows, 'duoscc') + '</span><span>'
+        + pct + '% (' + done + '/' + total + ')</span></div>';
+  html += '<div style="background:#0d1117;border-radius:4px;height:8px;overflow:hidden;">';
+  html += '<div style="height:100%;border-radius:4px;background:' + barColor + ';width:' + pct + '%;transition:width 0.4s;"></div>';
+  html += '</div></div>';
+  // Org / binding box (where the Duo card shows its login box)
+  html += '<div style="background:#0d1117;border:1px solid #1c2733;border-radius:6px;padding:10px 12px;margin-bottom:14px;">';
+  html += '<div style="display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:12px;align-items:center;">';
+  html += '<span style="color:#8899aa;">Org</span><span style="color:#cdd6e0;font-weight:600;">' + (info.org ? 'PseudoCo-' + escHtml(info.org) : '?') + '</span>';
+  html += '<span style="color:#8899aa;">Duo admin</span><span style="color:#cdd6e0;font-family:monospace;">' + escHtml(info.admin_host || '?') + '</span>';
+  html += '<span style="color:#8899aa;">Bound to</span><span style="color:' + (boundHere ? '#00e68a' : '#ffb74d') + ';font-weight:600;">'
+        + escHtml(info.bound_pod || 'none') + (info.bound_at ? ' <span style="color:#667788;font-weight:400;">(' + escHtml(info.bound_at) + ')</span>' : '') + '</span>';
+  html += '<span style="color:#8899aa;">Sign-in</span><span style="color:#8899aa;">automator via Cloud Control &rarr; Security &rarr; Launch Duo Admin Panel (no password)</span>';
+  html += '</div>';
+  if (info.problem) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">' + escHtml(info.problem) + '</div>';
+  if (info.duo_conflict) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">Refused: ' + escHtml(info.duo_conflict) + '. Never run Duo and DUO-SCC on one POD.</div>';
+  if (info.bound_pod && !boundHere) html += '<div style="color:#ffb74d;font-size:12px;margin-top:6px;">Binding moves the org from ' + escHtml(info.bound_pod) + ': step 3 stops that POD&#39;s Auth Proxy.</div>';
+  html += '</div>';
+  // Step tiles
+  html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;">';
+  order.forEach((s, i) => {
+    const st0 = steps[s] || {}, st = st0.status || 'pending';
+    const result = (st0.result || '').substring(0, 180);
+    const dur = formatDur(st0.started_at, st0.completed_at);
+    const cardBorder = st === 'failed'    ? 'border-left:3px solid #ff4757;'
+                     : st === 'running'   ? 'border-left:3px solid #02c8ff;'
+                     : st === 'completed' ? 'border-left:3px solid #00e68a;'
+                     : st === 'skipped'   ? 'border-left:3px solid #445566;opacity:0.7;'
+                     : '';
+    html += '<div class="step-card" style="' + cardBorder + '" title="' + escHtml(st0.result || '') + '">';
+    html += '<div class="step-num">Step ' + (i+1) + '/' + total + '</div>';
+    html += '<div class="step-name">' + escHtml(labels[s] || s) + '</div>';
+    html += pipelineBadge(st);
+    if (result) html += '<div class="step-result">' + escHtml(result.split('\\n')[0]) + '</div>';
+    const est = (((window.STEP_SECS || {}).duoscc || {})[s]) ?? DUO_SCC_STEP_SECS[s];
+    if (st === 'running') {
+      const t0 = duoStarted(st0.started_at);
+      const el = t0 ? Math.round((Date.now() - t0) / 1000) : 0;
+      const left = est != null ? est - el : null;
+      html += '<div class="step-dur" style="color:#02c8ff;">' + duoEta(el) + ' elapsed'
+            + (left != null ? (left > 0 ? ' ~' + duoEta(left) + ' left'
+                                        : ' (over est ~' + duoEta(est) + ')') : '')
+            + '</div>';
+    } else if (dur) {
+      html += '<div class="step-dur">' + dur + '</div>';
+    } else if (st === 'pending' && est > 0) {
+      html += '<div class="step-dur" style="color:#667788;">~' + duoEta(est) + ' est</div>';
+    }
+    html += '</div>';
+  });
+  html += '</div>';
+  grid.innerHTML = html;
+  setTimeout(() => {
+    const rb = document.getElementById('duoscc-run-btn');
+    if (rb) rb.onclick = async () => {
+      rb.disabled = true;
+      const r = await fetch('/api/duo-scc/run/' + podId, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      const d = await r.json();
+      if (d.status !== 'started') alert(d.message || 'DUO-SCC did not start');
+      loadDuoSccStatus(podId); _duoSccStartPoller(podId);
+    };
+    const xb = document.getElementById('duoscc-reset-btn');
+    if (xb) xb.onclick = async () => {
+      if (!confirm('Clear the DUO-SCC step rows for ' + podId + '? The Duo org, AD connection and binding stay.')) return;
+      await fetch('/api/duo-scc/reset/' + podId, {method: 'POST'});
+      loadDuoSccStatus(podId);
+    };
+  }, 0);
+}
 
 async function loadDuoStatus(podId) {
   if (window._duoPoller) { clearInterval(window._duoPoller); window._duoPoller = null; }
