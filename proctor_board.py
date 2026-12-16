@@ -67,7 +67,8 @@ def api_board():
 
 @board_bp.route("/api/board/<action>", methods=["POST"])
 def api_board_action(action):
-    if action not in ("event", "delete", "clear"):
+    # No "clear" here: anyone on the LAN can reach this port, and it acts with this proctor's key.
+    if action not in ("event", "delete"):
         return jsonify({"error": "unknown board action"}), 404
     status, body, ctype = _remote(f"/api/board/{action}", request.get_json(silent=True) or {})
     return Response(body, status=status, content_type=ctype)
