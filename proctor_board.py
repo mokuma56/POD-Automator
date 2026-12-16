@@ -65,6 +65,13 @@ def api_board():
     return Response(body, status=status, content_type=ctype)
 
 
+@board_bp.route("/api/board/ticket", methods=["GET"])
+def api_board_ticket():
+    from urllib.parse import quote
+    status, body, ctype = _remote("/api/board/ticket?email=" + quote(request.args.get("email", ""), safe=""))
+    return Response(body, status=status, content_type=ctype)
+
+
 @board_bp.route("/api/board/<action>", methods=["POST"])
 def api_board_action(action):
     # No "clear" here: anyone on the LAN can reach this port, and it acts with this proctor's key.
