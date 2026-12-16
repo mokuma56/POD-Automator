@@ -903,8 +903,11 @@ def api_pods():
             p["duoscc_configured"] = _sum["duo_configured"]
             # The DUO column shows whichever Duo this POD uses. DUO-SCC wins when it was asked for, or when the
             # duo card never ran here (release_prev clears a released POD's rows, so these are current).
-            _duo_ran = conn.execute("SELECT 1 FROM duo_steps WHERE pod_id=? LIMIT 1",
-                                    (p["pod_id"],)).fetchone() is not None
+            try:
+                _duo_ran = conn.execute("SELECT 1 FROM duo_steps WHERE pod_id=? LIMIT 1",
+                                        (p["pod_id"],)).fetchone() is not None
+            except sqlite3.Error:
+                _duo_ran = True  # unknown: keep the duo card's own fields
             if p["wants_duoscc"] or not _duo_ran:
                 p.update(_sum)
                 p["duo_card_name"] = "DUO-SCC"

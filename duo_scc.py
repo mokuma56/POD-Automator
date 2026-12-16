@@ -565,6 +565,8 @@ def prune_dead_proxies(page, log) -> tuple:
     page.goto(f"https://{host}{ad}", timeout=45000)
     page.wait_for_timeout(10000)
     left = page.evaluate(_PROXY_ROWS_JS)
+    if not any(not re.search(r"not connected", t, re.I) and re.search(r"connected to duo", t, re.I) for _, t in left):
+        return False, f"after cleanup no Auth Proxy record shows Connected ({len(left)} left): check this POD's proxy"
     still = [i[:4] + "…" for i in dead if any(r[0] == i for r in left)]
     msg = (f"removed {len(gone)} dead record(s) ({', '.join(gone) or '-'}); {len(left)} left"
            + (f"; still listed: {', '.join(still)}" if still else "")
@@ -689,10 +691,15 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
         broken = proxy_health(pod_id, lg) if need <= set(sections) else []
         if broken:
             msg += f"; proxy reports errors in: {', '.join(broken)}"
-        return (bool(ad) and not missing and svc.lower() == "running" and need <= set(sections)
-                and not broken), msg
+        ok = (bool(ad) and not missing and svc.lower() == "running" and need <= set(sections) and not broken)
+        st["verified"] = ok
+        return ok, msg
 
     def s_cleanup():
+        # Deleting is irreversible: only right after THIS run proved our proxy healthy (a from_step run that
+        # skipped verify could otherwise remove this POD's own record while some other one reads Connected).
+        if not st.get("verified"):
+            return "skipped", "verify did not pass in this run; old proxy records left alone"
         return prune_dead_proxies(need_page(), lg)
 
     fns = {"scope_check": s_scope, "admin_access": s_admin, "release_prev": s_release,

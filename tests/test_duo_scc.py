@@ -182,3 +182,17 @@ def test_dead_proxy_ids_only_with_a_connected_record():
     assert duo_scc.dead_proxy_ids([r for r in rows if r[0] != "PRB"]) == []
     assert duo_scc.dead_proxy_ids([("PRX", "Authentication Proxy")]) == []
     assert duo_scc.dead_proxy_ids([]) == []
+
+
+def test_cleanup_skips_unless_verify_passed_in_this_run(monkeypatch, tmp_path):
+    db = str(tmp_path / "s.db")
+    called = []
+    monkeypatch.setattr(duo_scc, "prune_dead_proxies", lambda page, log: called.append(1) or (True, "x"))
+    monkeypatch.setattr(duo_scc, "duo_card_conflict", lambda pod, db: "")
+    monkeypatch.setattr(duo_scc, "org_for_pod", lambda pod, db: "510")
+    monkeypatch.setattr(duo_scc, "load_org", lambda org: {"org": org, "sa_org_id": "1", "admin_api": {}})
+    import duo_automation as da
+    monkeypatch.setattr(da, "winrm_sweep_stale", lambda pod, log: None)
+    ok, _ = duo_scc.run_card("POD-18", db, from_step=duo_scc.DUO_SCC_STEPS.index("proxy_cleanup"), log=lambda s: None)
+    assert not called
+    assert duo_scc.get_steps("POD-18", db)["proxy_cleanup"]["status"] == "skipped"
