@@ -31,3 +31,17 @@ def test_preflight_treats_duoscc_like_duo(monkeypatch):
     monkeypatch.setattr(d, "_dashboard_fav_check", lambda *a, **k: ("ok", ""))
     d._preflight_gate("POD-X", ["duoscc"], log_fn=lambda m: None)
     assert {"AD1 WinRM", "AD1 LDAP"} <= seen["labels"]
+
+
+def test_duoscc_summary_drives_the_duo_dot():
+    import duo_scc
+    want = list(duo_scc.DUO_SCC_STEPS)
+    allok = {k: ("completed", "ok") for k in want}
+    allok["release_prev"] = ("skipped", "nothing to release")
+    s = d._duoscc_summary(allok, want)
+    assert s["duo_configured"] == "yes" and s["duo_done"] == len(want) and not s["duo_failed"]
+    part = dict(allok, sso_test=("failed", "Invalid credentials"))
+    s = d._duoscc_summary(part, want)
+    assert s["duo_configured"] == "" and s["duo_failed"] and s["duo_done"] == len(want) - 1
+    s = d._duoscc_summary({"scope_check": ("completed", "ok")}, want)
+    assert s["duo_configured"] == "" and s["duo_done"] == 1 and not s["duo_failed"]

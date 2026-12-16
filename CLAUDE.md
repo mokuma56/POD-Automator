@@ -251,6 +251,11 @@ on Security Cloud Sign On; enter SCC through the CC top bar, and wait for `https
   `oc = _oc_for(pod_id, oc)` after its read and `_oc_save(...)` for each write, or it will use the stale DB row.
   Close the card's own browser first: two sync Playwrights on one thread fail.
 - Run modes `+ DUO-SCC` and `+ DUO-SCC + ISE` (`run_addons` `duoscc`); `_clean_addons` refuses duo + duoscc.
+- The DUO column dot and the DUO CONFIGURED tile use DUO-SCC's steps (`_duoscc_summary`) when the POD asked for
+  `duoscc` or the duo card never ran there; `release_prev` clears the released POD's DUO-SCC rows.
+- `proxy_cleanup` (last, soft): every bind enrolls a new Auth Proxy record; after a verified bind it disconnects the
+  "Not connected to Duo" ones, and only if at least one record is connected (`dead_proxy_ids`). Duo's Disconnect
+  and its "Disconnect proxy" confirm ignore role locators: coordinate clicks.
 
 ### `ui_wait.wait_for` returns on the first truthy probe
 A probe that returns `'disabled'` ends the wait at once. Wait for the ready value only and classify after the

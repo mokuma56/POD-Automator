@@ -38,7 +38,7 @@ import subprocess
 from pathlib import Path
 
 DUO_SCC_STEPS = ["scope_check", "admin_access", "release_prev", "ad_connect", "ad_sync",
-                 "sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test", "verify"]
+                 "sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test", "verify", "proxy_cleanup"]
 DUO_SCC_LABELS = {
     "scope_check": "Scope Check (POD ↔ Org)",
     "admin_access": "Duo Admin Access",
@@ -51,11 +51,13 @@ DUO_SCC_LABELS = {
     "mfa_policy": "Lab MFA Policy",
     "sso_test": "SSO Login Test",
     "verify": "Verify Users + Proxy",
+    "proxy_cleanup": "Clean Up Old Proxies",
 }
 NOT_BUILT: set = set()
 # Phase-2 failures are reported but do not stop the card (same policy as the duo card): each is independent
 # enough that the next one still tells you something.
-SOFT_STEPS = {"sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test"}
+# proxy_cleanup is housekeeping: the POD is already bound and verified when it runs.
+SOFT_STEPS = {"sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test", "proxy_cleanup"}
 SSO_STEPS = ("sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test")
 AD_GROUPS = ("IoT", "MAIN", "PROD")
 
@@ -483,6 +485,93 @@ def sa_scim_step(pod_id: str, db_path: str, oc: dict, log) -> tuple[bool, str]:
 
 # ── runner ───────────────────────────────────────────────────────────────────
 
+# ── dead Auth Proxy records ──────────────────────────────────────────────────
+# Every bind enrolls a fresh Auth Proxy under Duo SSO → Active Directory, and the old POD's record stays
+# behind as "Not connected to Duo". Only one POD is bound per org, so after a verified bind every record
+# that is not connected is dead.
+
+def dead_proxy_ids(rows: list) -> list:
+    """rows = [(record_id, row_text)]. The ids to delete: the not-connected ones, and only when at least one
+    record is connected (never empty the list on a page that rendered no status, or while ours is down)."""
+    def connected(t):
+        return bool(re.search(r"\bconnected to duo\b", t, re.I)) and not re.search(r"not connected", t, re.I)
+    if not any(connected(t) for _, t in rows):
+        return []
+    return [i for i, t in rows if re.search(r"not connected to duo", t, re.I)]
+
+
+_PROXY_ROWS_JS = """() => Array.from(document.querySelectorAll('tr')).map(r => {
+  const a = r.querySelector('a[href*="/authproxies/"]');
+  return a ? [a.getAttribute('href').split('/').pop(), (r.innerText || '').replace(/\\s+/g, ' ').trim()] : null;
+}).filter(Boolean)"""
+
+_CLICK_TEXT_JS = """(label) => {
+  const b = Array.from(document.querySelectorAll('button,a,[role=button]'))
+    .find(x => (x.innerText || '').trim() === label && x.offsetParent !== null);
+  if (!b) return null;
+  b.scrollIntoView({block: 'center'});
+  const q = b.getBoundingClientRect();
+  return [q.x + q.width / 2, q.y + q.height / 2];
+}"""
+
+
+def _ad_source_path(page, host: str) -> str:
+    page.goto(f"https://{host}/sso?selected_tab=authentication_sources", timeout=45000)
+    page.wait_for_timeout(6000)
+    href = page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
+        .find(x => /^active directory$/i.test((x.innerText || '').trim())); return a ? a.getAttribute('href') : null; }""")
+    if not href or "/sso/authsources/" not in href:
+        raise RuntimeError("Active Directory auth source not listed under Duo SSO")
+    return href
+
+
+def prune_dead_proxies(page, log) -> tuple:
+    """Disconnect every 'Not connected to Duo' Auth Proxy record (Duo's own Disconnect → 'Disconnect proxy').
+    Duo's React buttons ignore role locators, so both clicks are coordinate clicks."""
+    host = page.url.split("/")[2]
+    ad = _ad_source_path(page, host)
+    page.goto(f"https://{host}{ad}", timeout=45000)
+    page.wait_for_timeout(10000)
+    rows = page.evaluate(_PROXY_ROWS_JS)
+    dead = dead_proxy_ids(rows)
+    if not rows:
+        return "skipped", "no Auth Proxy records listed"
+    if not dead:
+        n_conn = sum(1 for _, t in rows if not re.search(r"not connected", t, re.I))
+        return "skipped", f"{len(rows)} record(s), none dead" + ("" if n_conn else " (none connected: left alone)")
+    gone, errs = [], []
+    for rid in dead:
+        page.goto(f"https://{host}{ad}/authproxies/{rid}", timeout=45000)
+        page.wait_for_timeout(8000)
+        if "Not connected to Duo" not in page.evaluate("() => document.body.innerText"):
+            errs.append(f"{rid[:4]}… no longer shows Not connected")
+            continue
+        xy = page.evaluate(_CLICK_TEXT_JS, "Disconnect")
+        if not xy:
+            errs.append(f"{rid[:4]}… has no Disconnect")
+            continue
+        page.wait_for_timeout(600)
+        xy = page.evaluate(_CLICK_TEXT_JS, "Disconnect")
+        page.mouse.click(*xy)
+        page.wait_for_timeout(2500)
+        xy = page.evaluate(_CLICK_TEXT_JS, "Disconnect proxy")
+        if not xy:
+            errs.append(f"{rid[:4]}… no 'Disconnect proxy' confirm")
+            continue
+        page.mouse.click(*xy)
+        page.wait_for_timeout(5000)
+        gone.append(rid[:4] + "…")
+        log(f"disconnected dead Auth Proxy record {rid[:4]}…")
+    page.goto(f"https://{host}{ad}", timeout=45000)
+    page.wait_for_timeout(10000)
+    left = page.evaluate(_PROXY_ROWS_JS)
+    still = [i[:4] + "…" for i in dead if any(r[0] == i for r in left)]
+    msg = (f"removed {len(gone)} dead record(s) ({', '.join(gone) or '-'}); {len(left)} left"
+           + (f"; still listed: {', '.join(still)}" if still else "")
+           + (f"; {'; '.join(errs)}" if errs else ""))
+    return (not still and not errs), msg
+
+
 def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[bool, str]:
     import duo_automation as da
     _log = log or (lambda s: print(f"  [duo-scc] {s}"))
@@ -542,6 +631,7 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
             return False, (f"could not stop the Auth Proxy on {prev} ({type(e).__name__}: {str(e)[:80]}); "
                            f"it still holds this org's directory keys. Stop it by hand or reset the AD "
                            f"connection's secret key in Duo, then re-run from this step")
+        reset_steps(prev, db_path)  # its tiles must not stay green: the org is no longer bound there
         if svc.startswith("not-ours:"):
             return "skipped", (f"{prev}'s Auth Proxy no longer points at this org ({svc[9:]}); left untouched")
         return True, f"{prev}: [cloud] blanked, DuoAuthProxy {svc}"
@@ -602,10 +692,13 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
         return (bool(ad) and not missing and svc.lower() == "running" and need <= set(sections)
                 and not broken), msg
 
+    def s_cleanup():
+        return prune_dead_proxies(need_page(), lg)
+
     fns = {"scope_check": s_scope, "admin_access": s_admin, "release_prev": s_release,
            "ad_connect": s_connect, "ad_sync": s_sync, "sa_scim": s_sa_scim, "sso_saml": s_sso_saml,
            "sso_authsource": s_sso_authsource, "mfa_policy": s_mfa, "sso_test": s_sso_test,
-           "verify": s_verify}
+           "verify": s_verify, "proxy_cleanup": s_cleanup}
     soft_failed: list = []
     try:
         for i, name in enumerate(DUO_SCC_STEPS):

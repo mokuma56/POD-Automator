@@ -98,7 +98,8 @@ def test_step_results_never_hold_integration_keys(db):
 
 def test_step_order_matches_the_duo_card_shape():
     assert duo_scc.DUO_SCC_STEPS[:5] == ["scope_check", "admin_access", "release_prev", "ad_connect", "ad_sync"]
-    assert duo_scc.DUO_SCC_STEPS[-1] == "verify"
+    assert duo_scc.DUO_SCC_STEPS[-2:] == ["verify", "proxy_cleanup"]
+    assert "proxy_cleanup" in duo_scc.SOFT_STEPS
     assert set(duo_scc.SSO_STEPS) <= set(duo_scc.DUO_SCC_STEPS)
     assert not duo_scc.NOT_BUILT
     assert all(s in duo_scc.DUO_SCC_LABELS for s in duo_scc.DUO_SCC_STEPS)
@@ -170,3 +171,14 @@ def test_proxy_section_errors_sees_broken_sso():
     new_401 = "CloudSSO Connector Module\nError: 401 Invalid signature in request credentials\n"
     assert duo_scc.proxy_section_errors("", new_401) == ["sso"]
     assert duo_scc.proxy_section_errors("SUMMARY\nNo issues found\n", "") == []
+
+
+def test_dead_proxy_ids_only_with_a_connected_record():
+    rows = [("PRA", "Authentication Proxy 1 Not connected to Duo Active Directory 6.5.1"),
+            ("PRB", "Authentication Proxy 1 Connected to Duo Active Directory 6.5.1"),
+            ("PRC", "Authentication Proxy (2) Not connected to Duo Unassigned Unknown")]
+    assert duo_scc.dead_proxy_ids(rows) == ["PRA", "PRC"]
+    # Ours is down (or the page rendered no status): delete nothing.
+    assert duo_scc.dead_proxy_ids([r for r in rows if r[0] != "PRB"]) == []
+    assert duo_scc.dead_proxy_ids([("PRX", "Authentication Proxy")]) == []
+    assert duo_scc.dead_proxy_ids([]) == []

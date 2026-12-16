@@ -731,6 +731,18 @@ def _clean_addons(raw) -> list:
     return wanted
 
 
+def _duoscc_summary(rows: dict, want: list) -> dict:
+    """DUO-SCC steps → the duo_* fields the DUO dot and the DUO CONFIGURED tile read.
+    rows = {step: (status, result)}. Same rule as the duo card: configured only when every step is done."""
+    degraded = [k for k in want if rows.get(k, ("", ""))[0] == "completed"
+                and _result_contradicts_success(rows[k][1])]
+    done = [k for k in want if rows.get(k, ("", ""))[0] in ("completed", "skipped") and k not in degraded]
+    return {"duo_done": len(done), "duo_total": len(want),
+            "duo_configured": "yes" if len(done) == len(want) else "",
+            "duo_failed": any(v[0] == "failed" for v in rows.values()) or bool(degraded),
+            "duo_degraded": len(degraded)}
+
+
 def _addon_progress(conn, pod_id: str, run_addons: str) -> dict:
     """Step counts for the optional cards this POD was launched with.
 
@@ -878,15 +890,24 @@ def api_pods():
         p["wants_duo"] = "duo" in _addons
         p["wants_ise"] = "ise" in _addons
         p["wants_duoscc"] = "duoscc" in _addons
-        if p["wants_duoscc"]:
-            try:
-                import duo_scc as _ds_ok
-                _dsr = {r["step_name"]: r["status"] for r in conn.execute(
-                    "SELECT step_name, status FROM duo_scc_steps WHERE pod_id=?", (p["pod_id"],))}
-                p["duoscc_configured"] = "yes" if all(
-                    _dsr.get(k) in ("completed", "skipped") for k in _ds_ok.DUO_SCC_STEPS) else ""
-            except (sqlite3.Error, ImportError):
-                p["duoscc_configured"] = ""
+        p["duoscc_configured"] = ""
+        p["duo_card_name"] = "Duo"
+        try:
+            import duo_scc as _ds_ok
+            _dsr = {r["step_name"]: (r["status"], r["result"] or "") for r in conn.execute(
+                "SELECT step_name, status, result FROM duo_scc_steps WHERE pod_id=?", (p["pod_id"],))}
+        except (sqlite3.Error, ImportError):
+            _dsr = {}
+        if _dsr:
+            _sum = _duoscc_summary(_dsr, list(_ds_ok.DUO_SCC_STEPS))
+            p["duoscc_configured"] = _sum["duo_configured"]
+            # The DUO column shows whichever Duo this POD uses. DUO-SCC wins when it was asked for, or when the
+            # duo card never ran here (release_prev clears a released POD's rows, so these are current).
+            _duo_ran = conn.execute("SELECT 1 FROM duo_steps WHERE pod_id=? LIMIT 1",
+                                    (p["pod_id"],)).fetchone() is not None
+            if p["wants_duoscc"] or not _duo_ran:
+                p.update(_sum)
+                p["duo_card_name"] = "DUO-SCC"
         p["addons_ok"] = (
             (not p["wants_duo"] or p.get("duo_configured") == "yes")
             and (not p["wants_duoscc"] or p.get("duoscc_configured") == "yes")
@@ -13290,7 +13311,7 @@ function renderTable(pods) {
       <td style="text-align:center;white-space:nowrap"><span style="color:${vpnColor};font-size:18px;line-height:1" title="${p.vpn_detail || ''}">&#x25cf;</span>${preflightBadge(p)}</td>
       <td style="font-size:11px;color:#667788">${serial}</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${p.sdwan_online === 'yes' ? '#00e68a' : '#ff4757'}">&#x25cf;</td>
-      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.duo_configured, p.duo_failed, p.duo_done)}" title="${cardTip('Duo', p.duo_configured, p.duo_failed, p.duo_done, p.duo_total, 0)}">&#x25cf;</td>
+      <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.duo_configured, p.duo_failed, p.duo_done)}" title="${cardTip(p.duo_card_name || 'Duo', p.duo_configured, p.duo_failed, p.duo_done, p.duo_total, 0)}">&#x25cf;</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${cardDot(p.ise_configured, p.ise_failed, p.ise_done, p.ise_degraded, p.ise_hard_failed)}" title="${cardTip('ISE', p.ise_configured, p.ise_failed, p.ise_done, p.ise_total, p.ise_degraded, p.ise_degraded_detail)}">&#x25cf;</td>
       <td style="font-size:11px;color:#667788;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${p.scc_org||''}">${p.scc_org ? '<span style="color:#02c8ff">&#x25cf;</span> ' + (p.scc_org.match(/pseudoco-(\\d+)--/) ? p.scc_org.match(/pseudoco-(\\d+)--/)[1] : p.scc_org) : '<span style="color:#667788">—</span>'}</td>
       <td>${pipeLabel}</td>
@@ -16889,7 +16910,7 @@ async function pollDuoSccLogs(podId) {
 // Fallback estimates (clean re-bind, POD-18 2026-12-16, ~17 min); measured medians from /api/step-timings win.
 const DUO_SCC_STEP_SECS = {
   scope_check: 1, admin_access: 47, release_prev: 30, ad_connect: 110, ad_sync: 27,
-  sa_scim: 216, sso_saml: 135, sso_authsource: 272, mfa_policy: 125, sso_test: 90, verify: 25,
+  sa_scim: 216, sso_saml: 135, sso_authsource: 272, mfa_policy: 125, sso_test: 90, verify: 25, proxy_cleanup: 90,
 };
 function renderDuoSccGrid(podId, data) {
   const grid = document.getElementById('duoscc-grid');
