@@ -35,6 +35,11 @@ DB_PATH = DATA_DIR / "data" / "pod_state.db"
 
 app = Flask(__name__)
 
+# Proctor Board (/board + /api/board): live "who owns which student ticket" view fed by
+# every proctor's Patch watcher. Own DB file (data/proctor_board.db), wiped per event.
+from proctor_board import board_bp, clear_board as _clear_proctor_board  # noqa: E402
+app.register_blueprint(board_bp)
+
 # ---- VPN status check ---- #
 def check_pod_vpn(pod_id):
     """Check VPN status for a POD — inspect container directly."""
@@ -937,6 +942,8 @@ def api_patch_start():
     if not ok:
         return jsonify({"ok": False, "error": who}), 400
     prep_ok, prep = _patch_kit("prep", timeout=90)
+    if prep_ok:
+        _clear_proctor_board()   # new event: last event's ticket board goes; fixes stay in git
     return jsonify({"ok": prep_ok, "bot": who, "prep": prep,
                     "session_link": _patch_session_link()}), (200 if prep_ok else 500)
 
@@ -11813,10 +11820,17 @@ DASHBOARD_HTML = """
             style="background:#1a2d4a;border-color:#02c8ff;color:#02c8ff;">&#9776; Full table</button>
     <button id="btn-view-summary" class="btn-start-all" onclick="setPodView('summary')"
             style="background:#2d3f50;border-color:#445566;color:#cdd6e0;">&#9636; Summary</button>
+    <button id="btn-view-board" class="btn-start-all" onclick="setPodView('board')"
+            title="Proctor Board: every student ticket from Patch and which proctor owns it"
+            style="background:#2d3f50;border-color:#445566;color:#cdd6e0;">&#x1F3AB; Tickets</button>
     <span style="font-size:11px;color:#667788;">Summary shows every POD's pipeline as dots &mdash; click a row for detail</span>
   </div>
 
   <div id="pod-summary" style="display:none;"></div>
+  <div id="pod-board" style="display:none;">
+    <iframe id="pod-board-frame" src="about:blank" title="Proctor Board"
+            style="width:100%;height:82vh;border:1px solid #1a2d4a;border-radius:8px;background:#0a1220;"></iframe>
+  </div>
 
   <table id="pod-table">
     <thead>
@@ -12357,8 +12371,22 @@ function setPodView(mode) {
   const sum   = document.getElementById('pod-summary');
   const bf    = document.getElementById('btn-view-full');
   const bs    = document.getElementById('btn-view-summary');
+  const bb    = document.getElementById('btn-view-board');
+  const board = document.getElementById('pod-board');
+  const frame = document.getElementById('pod-board-frame');
   const on  = 'background:#1a2d4a;border-color:#02c8ff;color:#02c8ff;';
   const off = 'background:#2d3f50;border-color:#445566;color:#cdd6e0;';
+  // The board polls on its own inside the iframe: load it only while it is shown.
+  board.style.display = mode === 'board' ? 'block' : 'none';
+  bb.style.cssText = mode === 'board' ? on : off;
+  if (mode === 'board') {
+    table.style.display = 'none';  sum.style.display = 'none';
+    bf.style.cssText = off; bs.style.cssText = off;
+    if (_sumPollId) { clearInterval(_sumPollId); _sumPollId = null; }
+    if (!frame.src.endsWith('/board')) frame.src = '/board';
+    return;
+  }
+  if (frame.src !== 'about:blank') frame.src = 'about:blank';
   if (mode === 'summary') {
     table.style.display = 'none';  sum.style.display = 'block';
     bs.style.cssText = on; bf.style.cssText = off;

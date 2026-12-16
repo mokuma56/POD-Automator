@@ -39,6 +39,10 @@ Never write a credential into this file, a commit message, or a log line.
 
 - `dashboard.py` — Flask app, 106 routes, plus a ~5,000-line embedded HTML/CSS/JS
   template string (`DASHBOARD_HTML`, from line ~6872). All UI lives there.
+- `proctor_board.py` — Proctor Board blueprint (`/board`, `/api/board*`): live per-event view of
+  Patch student tickets and which proctor owns each, fed by proctor_kit's `webex_tickets.py`.
+  Own DB `data/proctor_board.db`; shown in the dashboard's 🎫 Tickets view; wiped by Clear board
+  and by Start Patch. Holds student emails + short message text, never credentials.
 - `onboard.py` — 21-step pipeline driver; `SOFT_FAIL_STEPS` marks non-blocking steps
 - `onboard_router.py` — SD-WAN router phases (steps 2–13) + switch/router upgrade logic
 - `ise_integrations.py` — 5 ISE steps (pxGrid, SCC, deactivate/reactivate, cdFMC, SGT verify)
