@@ -31,10 +31,8 @@ import datetime as _dt
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
-import subprocess
 from pathlib import Path
 
 DUO_SCC_STEPS = ["scope_check", "admin_access", "release_prev", "ad_connect", "ad_sync",
@@ -62,10 +60,6 @@ SSO_STEPS = ("sa_scim", "sso_saml", "sso_authsource", "mfa_policy", "sso_test")
 AD_GROUPS = ("IoT", "MAIN", "PROD")
 
 ORG_DIR = Path.home() / ".one_lab_automator" / "duo"
-AUTOMATOR_LOGIN = Path(os.environ.get(
-    "DUO_SCC_AUTOMATOR_LOGIN",
-    str(Path.home() / "sw_projects" / "one_lab_proctor" / "sso" / "automator_login.py")))
-AUTOMATOR_DEPS = ("playwright", "cryptography", "signxml", "lxml")
 _DI = re.compile(r"DI[A-Z0-9]{18}")
 
 
@@ -193,13 +187,11 @@ def owns_pod(pod_id: str, db_path: str) -> str:
 # ── automator → Duo Admin Panel ──────────────────────────────────────────────
 
 def _mint_form(org: str) -> str:
-    uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
-    cmd = [uv, "run", "--quiet"] + [a for d in AUTOMATOR_DEPS for a in ("--with", d)] + \
-          ["python3", str(AUTOMATOR_LOGIN), "--form", str(org)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if r.returncode != 0 or "SAMLResponse" not in r.stdout:
-        raise RuntimeError(f"automator sign-in form not minted (rc={r.returncode}): {r.stderr.strip()[-200:]}")
-    return r.stdout
+    import automator_sso  # this Mac's ~/.one_lab_automator (imported from the encrypted bundle on a proctor's Mac)
+    try:
+        return automator_sso.form_html(org)
+    except automator_sso.NotSetUp as e:
+        raise RuntimeError(f"automator sign-in not available: {e}") from None
 
 
 def _topbar_click(page, label: str, wait_s: int = 45) -> None:

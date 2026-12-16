@@ -3780,8 +3780,34 @@ def api_duo_scc_status(pod_id):
     except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
         info["problem"] = str(e)[:200]
     info["duo_conflict"] = _ds.duo_card_conflict(pod_id, db_path)
+    import automator_sso as _asso
+    info["automator"] = _asso.status()  # org numbers and readiness only, never a key or id
     return jsonify({"steps": steps, "info": info, "order": _ds.DUO_SCC_STEPS,
                     "labels": _ds.DUO_SCC_LABELS, "running": pod_id in _DUO_SCC_INFLIGHT})
+
+
+@app.route("/api/automator/import", methods=["POST"])
+def api_automator_import():
+    """Install an encrypted automator bundle (automator_bundle.py) into this Mac's ~/.one_lab_automator.
+    Local browser only: the dashboard listens on the LAN, and this replaces the keys every DUO-SCC run uses.
+    The passphrase is never logged or stored."""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"status": "error", "message": "Import the automator bundle from this Mac's own browser "
+                        "(http://localhost:5050), not over the network."}), 403
+    import automator_bundle as _ab
+    f = request.files.get("bundle")
+    pw = request.form.get("passphrase", "")
+    if not f or not pw:
+        return jsonify({"status": "error", "message": "choose the bundle file and type its passphrase"}), 400
+    try:
+        res = _ab.import_bundle(f.read(_ab.MAX_BUNDLE + 1), pw)
+    except _ab.BundleError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+    finally:
+        pw = ""
+    print(f"[automator] bundle imported: {len(res['orgs'])} orgs, org files "
+          f"{','.join(res['org_files']) or 'none'}, written {len(res['written'])}", flush=True)
+    return jsonify({"status": "ok", **res})
 
 
 @app.route("/api/duo-scc/run/<pod_id>", methods=["POST"])
@@ -16967,7 +16993,17 @@ function renderDuoSccGrid(podId, data) {
   html += '<span style="color:#8899aa;">Bound to</span><span style="color:' + (boundHere ? '#00e68a' : '#ffb74d') + ';font-weight:600;">'
         + escHtml(info.bound_pod || 'none') + (info.bound_at ? ' <span style="color:#667788;font-weight:400;">(' + escHtml(info.bound_at) + ')</span>' : '') + '</span>';
   html += '<span style="color:#8899aa;">Sign-in</span><span style="color:#8899aa;">automator via Cloud Control &rarr; Security &rarr; Launch Duo Admin Panel (no password)</span>';
+  const am = info.automator || {};
+  html += '<span style="color:#8899aa;">Automator keys</span><span style="color:' + (am.ready ? '#00e68a' : '#ff4757') + ';">'
+        + (am.ready ? 'ready on this Mac: ' + (am.orgs || []).length + ' orgs; org files: ' + escHtml((am.org_files || []).join(', ') || 'none')
+                    : escHtml(am.why || 'not set up')) + '</span>';
   html += '</div>';
+  html += '<details style="margin-top:8px;font-size:12px;color:#8899aa;"' + (am.ready ? '' : ' open') + '><summary style="cursor:pointer;">Import automator bundle (from the lead proctor)</summary>'
+        + '<div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">'
+        + '<input type="file" id="duoscc-bundle-file" accept=".olab,application/json" style="font-size:12px;color:#cdd6e0;">'
+        + '<input type="password" id="duoscc-bundle-pass" placeholder="Bundle passphrase" autocomplete="off" style="background:#0d1117;border:1px solid #334455;color:#cdd6e0;padding:4px 8px;border-radius:4px;font-size:12px;">'
+        + '<button id="duoscc-bundle-btn" style="background:#02c8ff;color:#000;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;">Import</button>'
+        + '</div><div style="margin-top:4px;color:#667788;">Open this page as http://localhost:5050 on this Mac. The keys stay in ~/.one_lab_automator (owner-only); the passphrase is not stored.</div></details>';
   if (info.problem) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">' + escHtml(info.problem) + '</div>';
   if (info.duo_conflict) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">Refused: ' + escHtml(info.duo_conflict) + '. Never run Duo and DUO-SCC on one POD.</div>';
   if (info.bound_pod && !boundHere) html += '<div style="color:#ffb74d;font-size:12px;margin-top:6px;">Binding moves the org from ' + escHtml(info.bound_pod) + ': step 3 stops that POD&#39;s Auth Proxy.</div>';
@@ -17014,6 +17050,20 @@ function renderDuoSccGrid(podId, data) {
       const d = await r.json();
       if (d.status !== 'started') alert(d.message || 'DUO-SCC did not start');
       loadDuoSccStatus(podId); _duoSccStartPoller(podId);
+    };
+    const ib = document.getElementById('duoscc-bundle-btn');
+    if (ib) ib.onclick = async () => {
+      const fi = document.getElementById('duoscc-bundle-file'), pi = document.getElementById('duoscc-bundle-pass');
+      if (!fi.files.length || !pi.value) { alert('Choose the bundle file and type its passphrase.'); return; }
+      const fd = new FormData(); fd.append('bundle', fi.files[0]); fd.append('passphrase', pi.value);
+      pi.value = ''; ib.disabled = true;
+      const r = await fetch('/api/automator/import', {method: 'POST', body: fd});
+      const d = await r.json();
+      ib.disabled = false;
+      alert(d.status === 'ok'
+        ? 'Imported: ' + d.orgs.length + ' orgs; org files: ' + (d.org_files.join(', ') || 'none') + (d.backed_up.length ? '\\nPrevious copies kept for: ' + d.backed_up.join(', ') : '')
+        : 'Import failed: ' + (d.message || r.status));
+      loadDuoSccStatus(podId);
     };
     const xb = document.getElementById('duoscc-reset-btn');
     if (xb) xb.onclick = async () => {

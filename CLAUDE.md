@@ -49,7 +49,13 @@ Never write a credential into this file, a commit message, or a log line.
 - `duo_scc.py` — 🔐 DUO-SCC tab: the persistent Duo enabled inside a PseudoCo SCC org (One Lab), bound per
   session to one POD's AD. Keys only in `~/.one_lab_automator/duo/<org>.json` (600), never `org_credentials`;
   the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
-  `one_lab_proctor/sso/automator_login.py --form`, Mac only). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`
+  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (parked):
+  `one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md`
+- `automator_sso.py` — automator sign-in (IdP-initiated SAML) for orgs under our IdP (510, 540–551). Generic code
+  only: the key, cert, `envs.json` and `automator.json` (email, IdP entity, Webex org) live in
+  `~/.one_lab_automator/` (700/600). This repo is **public**: never put those identifiers or keys in it.
+- `automator_bundle.py` — option B: `export` on the owner's Mac (passphrase typed in the terminal) → encrypted
+  `.olab`; proctors import it in the DUO-SCC tab (localhost only, `/api/automator/import`) or with `import`.
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines
 - `cloud_fabric.py` — Cloud Fabric tab (Meraki-managed EVPN): public Meraki API for prep/underlay;
   Dashboard session (iDAC Meraki tile) for Organization → Fabric and ISE admin-UI API for the
