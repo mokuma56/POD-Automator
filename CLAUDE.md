@@ -262,6 +262,9 @@ on Security Cloud Sign On; enter SCC through the CC top bar, and wait for `https
 - `proxy_cleanup` (last, soft): every bind enrolls a new Auth Proxy record; after a verified bind it disconnects the
   "Not connected to Duo" ones, and only if at least one record is connected (`dead_proxy_ids`). Duo's Disconnect
   and its "Disconnect proxy" confirm ignore role locators: coordinate clicks.
+- **Split binding (option B).** Every Mac with the bundle has its own copy of `duo/<org>.json` (`bound_pod`).
+  `release_prev` refuses when this Mac records no binding but Duo shows a connected Auth Proxy
+  (`foreign_binding`); `verify` requires exactly one connected record (re-reads ~3 min for a just-stopped proxy).
 
 ### `ui_wait.wait_for` returns on the first truthy probe
 A probe that returns `'disabled'` ends the wait at once. Wait for the ready value only and classify after the

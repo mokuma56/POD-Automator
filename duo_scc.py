@@ -482,12 +482,30 @@ def sa_scim_step(pod_id: str, db_path: str, oc: dict, log) -> tuple[bool, str]:
 # behind as "Not connected to Duo". Only one POD is bound per org, so after a verified bind every record
 # that is not connected is dead.
 
+def _connected(t: str) -> bool:
+    return bool(re.search(r"\bconnected to duo\b", t, re.I)) and not re.search(r"not connected", t, re.I)
+
+
+def connected_count(rows: list) -> int:
+    return sum(1 for _, t in rows if _connected(t))
+
+
+def foreign_binding(prev: str, rows: list) -> str:
+    """Each Mac holds its own copy of the org file (automator bundle). When this Mac records no binding but Duo
+    already has a connected Auth Proxy, another Mac bound the org: binding here would leave two PODs' proxies on
+    one Duo. Non-empty = refuse."""
+    n = connected_count(rows)
+    if prev or not n:
+        return ""
+    return (f"this Mac's org file records no binding, but Duo already shows {n} connected Auth Proxy record(s): "
+            f"the org is probably bound from another proctor's Mac. Re-bind from that Mac, or stop DuoAuthProxy on "
+            f"the POD it is bound to, then re-run")
+
+
 def dead_proxy_ids(rows: list) -> list:
     """rows = [(record_id, row_text)]. The ids to delete: the not-connected ones, and only when at least one
     record is connected (never empty the list on a page that rendered no status, or while ours is down)."""
-    def connected(t):
-        return bool(re.search(r"\bconnected to duo\b", t, re.I)) and not re.search(r"not connected", t, re.I)
-    if not any(connected(t) for _, t in rows):
+    if not connected_count(rows):
         return []
     return [i for i, t in rows if re.search(r"not connected to duo", t, re.I)]
 
@@ -517,14 +535,19 @@ def _ad_source_path(page, host: str) -> str:
     return href
 
 
-def prune_dead_proxies(page, log) -> tuple:
-    """Disconnect every 'Not connected to Duo' Auth Proxy record (Duo's own Disconnect → 'Disconnect proxy').
-    Duo's React buttons ignore role locators, so both clicks are coordinate clicks."""
+def proxy_rows(page) -> tuple:
+    """(rows, host, ad_path) from Duo SSO → Active Directory: rows = [(record_id, row_text)]."""
     host = page.url.split("/")[2]
     ad = _ad_source_path(page, host)
     page.goto(f"https://{host}{ad}", timeout=45000)
     page.wait_for_timeout(10000)
-    rows = page.evaluate(_PROXY_ROWS_JS)
+    return page.evaluate(_PROXY_ROWS_JS), host, ad
+
+
+def prune_dead_proxies(page, log) -> tuple:
+    """Disconnect every 'Not connected to Duo' Auth Proxy record (Duo's own Disconnect → 'Disconnect proxy').
+    Duo's React buttons ignore role locators, so both clicks are coordinate clicks."""
+    rows, host, ad = proxy_rows(page)
     dead = dead_proxy_ids(rows)
     if not rows:
         return "skipped", "no Auth Proxy records listed"
@@ -617,6 +640,9 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
 
     def s_release():
         prev = st["oc"].get("bound_pod") or ""
+        why = foreign_binding(prev, proxy_rows(need_page())[0])
+        if why:
+            return False, why
         if not prev or prev == pod_id:
             return "skipped", f"nothing to release (last bound to {prev or 'none'})"
         try:
@@ -684,6 +710,20 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
         if broken:
             msg += f"; proxy reports errors in: {', '.join(broken)}"
         ok = (bool(ad) and not missing and svc.lower() == "running" and need <= set(sections) and not broken)
+        if ok:
+            # Exactly one connected record = only this POD's proxy talks to this Duo. A just-released proxy can
+            # read Connected for a little while after its service stopped, so re-read for up to ~3 min.
+            n = 0
+            for _ in range(7):
+                n = connected_count(proxy_rows(need_page())[0])
+                if n == 1:
+                    break
+                st["page"].wait_for_timeout(20000)
+            msg += f"; connected Auth Proxy records: {n}"
+            if n != 1:
+                ok = False
+                msg += (" (another POD's proxy still points at this org: bound from another Mac?)" if n > 1
+                        else " (Duo does not show this POD's proxy as connected)")
         st["verified"] = ok
         return ok, msg
 

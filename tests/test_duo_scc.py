@@ -196,3 +196,13 @@ def test_cleanup_skips_unless_verify_passed_in_this_run(monkeypatch, tmp_path):
     ok, _ = duo_scc.run_card("POD-18", db, from_step=duo_scc.DUO_SCC_STEPS.index("proxy_cleanup"), log=lambda s: None)
     assert not called
     assert duo_scc.get_steps("POD-18", db)["proxy_cleanup"]["status"] == "skipped"
+
+
+def test_foreign_binding_and_connected_count():
+    on = ("PRB", "Authentication Proxy 1 Connected to Duo Active Directory")
+    off = ("PRA", "Authentication Proxy Not connected to Duo Unassigned")
+    assert duo_scc.connected_count([on, off, on]) == 2
+    assert duo_scc.foreign_binding("", [on, off])          # no local binding but Duo is in use: refuse
+    assert duo_scc.foreign_binding("POD-18", [on]) == ""   # this Mac bound it: normal release path
+    assert duo_scc.foreign_binding("", [off]) == ""        # nothing connected: first bind is fine
+    assert duo_scc.foreign_binding("", []) == ""
