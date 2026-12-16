@@ -35,8 +35,8 @@ DB_PATH = DATA_DIR / "data" / "pod_state.db"
 
 app = Flask(__name__)
 
-# Proctor Board (/board + /api/board): live "who owns which student ticket" view fed by
-# every proctor's Patch watcher. Own DB file (data/proctor_board.db), wiped per event.
+# Proctor Board (/board + /api/board): pass-through to the shared ticket board on the One Lab
+# proctor console (needs PROCTOR_BOARD_KEY in .env). No board data is kept here.
 from proctor_board import board_bp, clear_board as _clear_proctor_board  # noqa: E402
 app.register_blueprint(board_bp)
 
