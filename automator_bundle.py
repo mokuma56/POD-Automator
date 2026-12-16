@@ -2,7 +2,7 @@
 
 Export (owner's Mac, in a terminal; the passphrase is typed there and never stored):
   uv run python3 automator_bundle.py export ~/Desktop/automator.olab
-Import (proctor's Mac): dashboard DUO-SCC tab → Automator keys (upload + passphrase), or
+Import (proctor's Mac): dashboard home page → Automator Keys, under Org Credentials (upload + passphrase), or
   uv run python3 automator_bundle.py import ~/Downloads/automator.olab
 
 Send the file and the passphrase by different channels. The bundle holds the automator IdP key and cert,

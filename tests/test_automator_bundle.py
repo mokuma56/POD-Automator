@@ -102,3 +102,13 @@ def test_import_route_is_local_only(tmp_path, monkeypatch):
     assert r.status_code == 403 and not seen
     r = c.post("/api/automator/import", data=data(), environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 200 and seen["pw"] == PW
+
+
+def test_status_route_and_home_panel(monkeypatch):
+    import dashboard
+    monkeypatch.setattr(asso, "status", lambda: {"ready": True, "why": "", "orgs": ["510"], "org_files": ["510"]})
+    r = dashboard.app.test_client().get("/api/automator/status")
+    assert r.status_code == 200 and set(r.get_json()) == {"ready", "why", "orgs", "org_files"}
+    html = dashboard.DASHBOARD_HTML
+    assert html.index('id="org-creds-section"') < html.index('id="automator-keys-section"') < html.index('id="summary"')
+    assert 'id="duoscc-bundle-file"' not in html  # the import box lives only in the home panel now

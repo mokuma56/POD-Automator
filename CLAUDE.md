@@ -55,7 +55,7 @@ Never write a credential into this file, a commit message, or a log line.
   only: the key, cert, `envs.json` and `automator.json` (email, IdP entity, Webex org) live in
   `~/.one_lab_automator/` (700/600). This repo is **public**: never put those identifiers or keys in it.
 - `automator_bundle.py` — option B: `export` on the owner's Mac (passphrase typed in the terminal) → encrypted
-  `.olab`; proctors import it in the DUO-SCC tab (localhost only, `/api/automator/import`) or with `import`.
+  `.olab`; proctors import it in the home page **Automator Keys** panel under Org Credentials (localhost only, `/api/automator/import`) or with `import`. The DUO-SCC card only links there.
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines
 - `cloud_fabric.py` — Cloud Fabric tab (Meraki-managed EVPN): public Meraki API for prep/underlay;
   Dashboard session (iDAC Meraki tile) for Organization → Fabric and ISE admin-UI API for the

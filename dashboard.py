@@ -3786,6 +3786,13 @@ def api_duo_scc_status(pod_id):
                     "labels": _ds.DUO_SCC_LABELS, "running": pod_id in _DUO_SCC_INFLIGHT})
 
 
+@app.route("/api/automator/status")
+def api_automator_status():
+    """Readiness and org numbers only, never a key, cert or id."""
+    import automator_sso as _asso
+    return jsonify(_asso.status())
+
+
 @app.route("/api/automator/import", methods=["POST"])
 def api_automator_import():
     """Install an encrypted automator bundle (automator_bundle.py) into this Mac's ~/.one_lab_automator.
@@ -12005,6 +12012,32 @@ DASHBOARD_HTML = """
      </div>
    </div>
 
+   <!-- Automator Keys: the automator's way into the orgs under our IdP (DUO-SCC now, more cards later) -->
+   <div class="upload-section" id="automator-keys-section" style="margin-bottom:20px;padding:0;">
+     <div id="ak-header" onclick="toggleAutomatorKeys()" style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;cursor:pointer;user-select:none;">
+       <div style="display:flex;align-items:center;gap:10px;">
+         <span id="ak-chevron" style="font-size:12px;color:#445566;transition:transform 0.2s;">&#9654;</span>
+         <h3 style="margin:0;">Automator Keys</h3>
+         <span id="ak-count" style="font-size:11px;color:#445566;background:#0d1e30;border:1px solid #1a3a5a;border-radius:10px;padding:1px 8px;">checking&hellip;</span>
+       </div>
+       <span id="ak-hint" style="font-size:11px;color:#445566;">click to expand</span>
+     </div>
+     <div id="ak-body" style="display:none;padding:12px 16px 16px 16px;border-top:1px solid #1a2d4a;font-size:12px;color:#8899aa;">
+       <div id="ak-status" style="margin-bottom:10px;"></div>
+       <div id="ak-orgs" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+         <input type="file" id="ak-file" accept=".olab,application/json" style="font-size:12px;color:#cdd6e0;">
+         <input type="password" id="ak-pass" placeholder="Bundle passphrase" autocomplete="off" style="background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:5px 8px;font-size:12px;">
+         <button id="ak-import-btn" onclick="importAutomatorBundle()" style="padding:5px 12px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">&#8593; Import bundle</button>
+       </div>
+       <div style="margin-top:8px;color:#667788;line-height:1.5;">
+         The lead proctor exports the bundle on their Mac (<code>uv run python3 automator_bundle.py export &lt;file&gt;</code>) and sends the file and the passphrase by different channels.
+         Import here from this Mac&#39;s own browser (http://localhost:5050). Keys stay in <code>~/.one_lab_automator</code> (owner-only); the passphrase is not stored.
+         Used by DUO-SCC today; other cards will use it once they switch off iDAC.
+       </div>
+     </div>
+   </div>
+
    <div class="summary" id="summary"></div>
 
    <div class="toolbar-row" style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;position:relative;">
@@ -14795,6 +14828,56 @@ function toggleOrgCreds() {
   if (open && !document.querySelector('#org-creds-list .org-card')) initOrgCredsList();
 }
 
+// ── Automator Keys panel ─────────────────────────────────────────────────────
+async function loadAutomatorKeys() {
+  let st = {};
+  try { st = await (await fetch('/api/automator/status')).json(); } catch (e) { st = {ready: false, why: 'status unavailable'}; }
+  const badge = document.getElementById('ak-count'), status = document.getElementById('ak-status'), orgs = document.getElementById('ak-orgs');
+  if (!badge) return st;
+  const files = st.org_files || [];
+  badge.textContent = st.ready ? 'ready: ' + (st.orgs || []).length + ' orgs \\u00b7 org files: ' + (files.join(', ') || 'none') : 'not set up: import the bundle';
+  badge.style.color = st.ready ? '#00e68a' : '#ff4757';
+  badge.style.borderColor = st.ready ? '#0d5a3a' : '#5a1a1a';
+  status.innerHTML = st.ready
+    ? '<span style="color:#00e68a;">Ready on this Mac.</span> An org needs an org file before DUO-SCC can bind it (base setup).'
+    : '<span style="color:#ff4757;">' + escHtml(st.why || 'not set up') + '</span>';
+  orgs.innerHTML = (st.orgs || []).map(o => {
+    const has = files.includes(o);
+    return '<span title="' + (has ? 'org file present' : 'no org file yet (base setup)') + '" style="padding:2px 8px;border-radius:10px;font-size:11px;border:1px solid '
+      + (has ? '#0d5a3a;color:#00e68a' : '#334455;color:#667788') + ';">' + (has ? '&#10003; ' : '&#10007; ') + 'PseudoCo-' + escHtml(o) + '</span>';
+  }).join('');
+  return st;
+}
+
+function toggleAutomatorKeys(forceOpen) {
+  const body = document.getElementById('ak-body');
+  const open = forceOpen === true ? true : body.style.display === 'none';
+  body.style.display = open ? 'block' : 'none';
+  document.getElementById('ak-chevron').style.transform = open ? 'rotate(90deg)' : '';
+  document.getElementById('ak-hint').textContent = open ? 'click to collapse' : 'click to expand';
+  if (open) loadAutomatorKeys();
+}
+
+function openAutomatorKeys() {
+  toggleAutomatorKeys(true);
+  document.getElementById('automator-keys-section').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
+async function importAutomatorBundle() {
+  const fi = document.getElementById('ak-file'), pi = document.getElementById('ak-pass'), btn = document.getElementById('ak-import-btn');
+  if (!fi.files.length || !pi.value) { alert('Choose the bundle file and type its passphrase.'); return; }
+  const fd = new FormData(); fd.append('bundle', fi.files[0]); fd.append('passphrase', pi.value);
+  pi.value = ''; btn.disabled = true;
+  let d = {}, code = 0;
+  try { const r = await fetch('/api/automator/import', {method: 'POST', body: fd}); code = r.status; d = await r.json(); }
+  catch (e) { d = {message: String(e)}; }
+  btn.disabled = false; fi.value = '';
+  alert(d.status === 'ok'
+    ? 'Imported: ' + d.orgs.length + ' orgs; org files: ' + (d.org_files.join(', ') || 'none') + (d.backed_up.length ? '\\nPrevious copies kept for: ' + d.backed_up.join(', ') : '')
+    : 'Import failed: ' + (d.message || code));
+  loadAutomatorKeys();
+}
+
 async function importOrgCsv(input) {
   const statusEl = document.getElementById('org-import-status');
   if (!input.files.length) return;
@@ -16998,12 +17081,7 @@ function renderDuoSccGrid(podId, data) {
         + (am.ready ? 'ready on this Mac: ' + (am.orgs || []).length + ' orgs; org files: ' + escHtml((am.org_files || []).join(', ') || 'none')
                     : escHtml(am.why || 'not set up')) + '</span>';
   html += '</div>';
-  html += '<details style="margin-top:8px;font-size:12px;color:#8899aa;"' + (am.ready ? '' : ' open') + '><summary style="cursor:pointer;">Import automator bundle (from the lead proctor)</summary>'
-        + '<div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">'
-        + '<input type="file" id="duoscc-bundle-file" accept=".olab,application/json" style="font-size:12px;color:#cdd6e0;">'
-        + '<input type="password" id="duoscc-bundle-pass" placeholder="Bundle passphrase" autocomplete="off" style="background:#0d1117;border:1px solid #334455;color:#cdd6e0;padding:4px 8px;border-radius:4px;font-size:12px;">'
-        + '<button id="duoscc-bundle-btn" style="background:#02c8ff;color:#000;border:none;padding:5px 12px;border-radius:4px;cursor:pointer;font-size:12px;font-weight:600;">Import</button>'
-        + '</div><div style="margin-top:4px;color:#667788;">Open this page as http://localhost:5050 on this Mac. The keys stay in ~/.one_lab_automator (owner-only); the passphrase is not stored.</div></details>';
+  html += '<div style="margin-top:6px;font-size:12px;"><a href="#" id="duoscc-ak-link" style="color:#02c8ff;">Manage in Automator Keys &rarr;</a></div>';
   if (info.problem) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">' + escHtml(info.problem) + '</div>';
   if (info.duo_conflict) html += '<div style="color:#ff4757;font-size:12px;margin-top:6px;">Refused: ' + escHtml(info.duo_conflict) + '. Never run Duo and DUO-SCC on one POD.</div>';
   if (info.bound_pod && !boundHere) html += '<div style="color:#ffb74d;font-size:12px;margin-top:6px;">Binding moves the org from ' + escHtml(info.bound_pod) + ': step 3 stops that POD&#39;s Auth Proxy.</div>';
@@ -17051,20 +17129,8 @@ function renderDuoSccGrid(podId, data) {
       if (d.status !== 'started') alert(d.message || 'DUO-SCC did not start');
       loadDuoSccStatus(podId); _duoSccStartPoller(podId);
     };
-    const ib = document.getElementById('duoscc-bundle-btn');
-    if (ib) ib.onclick = async () => {
-      const fi = document.getElementById('duoscc-bundle-file'), pi = document.getElementById('duoscc-bundle-pass');
-      if (!fi.files.length || !pi.value) { alert('Choose the bundle file and type its passphrase.'); return; }
-      const fd = new FormData(); fd.append('bundle', fi.files[0]); fd.append('passphrase', pi.value);
-      pi.value = ''; ib.disabled = true;
-      const r = await fetch('/api/automator/import', {method: 'POST', body: fd});
-      const d = await r.json();
-      ib.disabled = false;
-      alert(d.status === 'ok'
-        ? 'Imported: ' + d.orgs.length + ' orgs; org files: ' + (d.org_files.join(', ') || 'none') + (d.backed_up.length ? '\\nPrevious copies kept for: ' + d.backed_up.join(', ') : '')
-        : 'Import failed: ' + (d.message || r.status));
-      loadDuoSccStatus(podId);
-    };
+    const akl = document.getElementById('duoscc-ak-link');
+    if (akl) akl.onclick = (e) => { e.preventDefault(); openAutomatorKeys(); };
     const xb = document.getElementById('duoscc-reset-btn');
     if (xb) xb.onclick = async () => {
       if (!confirm('Clear the DUO-SCC step rows for ' + podId + '? The Duo org, AD connection and binding stay.')) return;
@@ -17969,6 +18035,7 @@ load();
 setInterval(load, 5000);
 loadUpgradeConfig();
 initOrgCredsList();
+loadAutomatorKeys();
 loadKbTopCard();
 setInterval(loadKbTopCard, 30000);
 

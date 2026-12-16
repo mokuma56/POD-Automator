@@ -153,7 +153,7 @@ def load() -> tuple[dict, dict]:
     missing = [p.name for p in (KEY, CERT, ENVS, CONF) if not p.exists()]
     if not HOME.exists() or missing:
         raise NotSetUp("this Mac has no automator keys" + (f" (missing: {', '.join(missing)})" if HOME.exists() else "")
-                       + ": import the automator bundle (DUO-SCC tab → Automator keys)")
+                       + ": import the automator bundle (home page → Automator Keys, under Org Credentials)")
     _private(HOME)
     _private(KEY)
     envs, conf = json.loads(ENVS.read_text()), json.loads(CONF.read_text())
