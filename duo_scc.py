@@ -276,7 +276,7 @@ class OrgCtx:
         return enter_scc(ctx, self.org, self.oc, log)
 
 
-def open_duo_admin(org: str, oc: dict, log, headless: bool = True):
+def open_duo_admin(org: str, oc: dict, log, headless: bool = True, on_request=None):
     """Automator: CC (SAML) → top-bar Security → SCC org → Duo → Launch Duo Admin Panel.
 
     Returns (pw, browser, ctx, admin_page); the caller closes browser and stops pw.
@@ -286,6 +286,8 @@ def open_duo_admin(org: str, oc: dict, log, headless: bool = True):
     br = pw.chromium.launch(headless=headless)
     try:
         ctx = br.new_context(viewport={"width": 1400, "height": 900}, accept_downloads=True)
+        if on_request:  # base setup reads the SCC enterprise id off SCC's own API calls
+            ctx.on("request", on_request)
         scc, _eid = enter_scc(ctx, org, oc, log)
         eid = oc.get("enterprise_id", "")
         duo_url = "https://security.cisco.com/duo/dashboard/" + (f"?enterpriseId={eid}" if eid else "")

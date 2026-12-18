@@ -51,6 +51,10 @@ Never write a credential into this file, a commit message, or a log line.
   the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
   `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (parked):
   `one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md`
+- `duo_scc_base.py` — DUO-SCC base setup, once per org (`uv run --with playwright python3 duo_scc_base.py 540 [541 …]`):
+  automator → SCC → Launch Duo Admin Panel → creates the Admin API app → writes `duo/<org>.json` (600; org, admin_api,
+  admin_host, app_url, created, enterprise_id; never bound_*). Refuses an existing file, a page that is not PseudoCo-<org>,
+  ≠1 enterprise id, a Duo host another org file has, or an existing Admin API app.
 - `automator_sso.py` — automator sign-in (IdP-initiated SAML) for orgs under our IdP (510, 540–551). Generic code
   only: the key, cert, `envs.json` and `automator.json` (email, IdP entity, Webex org) live in
   `~/.one_lab_automator/` (700/600). This repo is **public**: never put those identifiers or keys in it.
