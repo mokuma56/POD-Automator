@@ -49,7 +49,7 @@ Never write a credential into this file, a commit message, or a log line.
 - `duo_scc.py` — 🔐 DUO-SCC tab: the persistent Duo enabled inside a PseudoCo SCC org (One Lab), bound per
   session to one POD's AD. Keys only in `~/.one_lab_automator/duo/<org>.json` (600), never `org_credentials`;
   the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
-  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (in progress, step 1 done 2026-12-21):
+  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (in progress: steps 1, 2, 3a done 2026-12-21):
   `one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md`
 - `duo_scc_base.py` — DUO-SCC base setup, once per org (`uv run --with playwright python3 duo_scc_base.py 540 [541 …]`):
   automator → SCC → Launch Duo Admin Panel → creates the Admin API app → writes `duo/<org>.json` (600; org, admin_api,
@@ -62,6 +62,8 @@ Never write a credential into this file, a commit message, or a log line.
   has_duo) when `pods.scc_org` is a PseudoCo org in `envs.json` and the key is on this Mac, else None = iDAC as before.
   Never requires the Duo file (only Duo steps do). POD-45 never. Host only: in a container it answers None without
   opening the DB.
+- `dashboard._host_scc_open` (the host SCC opener behind the ISE SCC/cdFMC/SGT steps and the SCC reset) tries
+  `_host_scc_open_automator` first for automator-mode PODs and falls back to iDAC on any failure (2026-12-21, user OK).
 - `automator_bundle.py` — option B: `export` on the owner's Mac (passphrase typed in the terminal) → encrypted
   `.olab`; proctors import it in the home page **Automator Keys** panel under Org Credentials (localhost only, `/api/automator/import`) or with `import`. The DUO-SCC card only links there.
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines
