@@ -49,7 +49,7 @@ Never write a credential into this file, a commit message, or a log line.
 - `duo_scc.py` — 🔐 DUO-SCC tab: the persistent Duo enabled inside a PseudoCo SCC org (One Lab), bound per
   session to one POD's AD. Keys only in `~/.one_lab_automator/duo/<org>.json` (600), never `org_credentials`;
   the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
-  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (in progress: steps 1, 2, 3a, 3b done 2026-12-21; Cloud Fabric blocked):
+  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (steps 1, 2, 3a, 3b done; first live e2e on POD-1/517 2026-12-21; Cloud Fabric blocked):
   `one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md`
 - `duo_scc_base.py` — DUO-SCC base setup, once per org (`uv run --with playwright python3 duo_scc_base.py 540 [541 …]`):
   automator → SCC → Launch Duo Admin Panel → creates the Admin API app → writes `duo/<org>.json` (600; org, admin_api,
@@ -171,6 +171,10 @@ be named `ciscosdwan.cfg` in `bootflash:` root.
   look frozen to a poller that doesn't page.
 - `kill -USR1 <dashboard pid>` dumps every thread's stack to `dashboard.log` (py-spy needs
   root on macOS).
+- **ISE 3.5 bottom warning bar** (2026-12-21: "Avoid installing or upgrading to ISE 3.5 Patch 5 … CSCwy54864")
+  covers the lower half of the Integration Catalog's Activate button; a centre click lands on the bar, ISE never
+  fetches an OTP and steps 2/4 fail "Could not read OTP token". `_ise_dismiss_banners` (called from
+  `_ise_dismiss_modal` and before each Activate) closes or hides small fixed bars at the bottom edge.
 - **SGT verify (ISE step 6)** checks Secure Access every 5 min for up to **40 min**
   (`SGT_VERIFY_WINDOW_S`; container waits 65 min, `SGT_IPC_DEADLINE_S`). 20 min was too
   short: on 2026-12-07 eight PODs had their tags only ~35 min in. **Pass = `Production`,
