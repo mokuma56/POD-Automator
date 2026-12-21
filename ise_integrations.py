@@ -544,9 +544,9 @@ def _scc_file_ipc_cdfmc(pod_id: str, otp_token: str, instance_name: str, log) ->
                    "in OK the SCC work SUCCEEDED and only this handoff failed.")
 
 
-# Host checks for up to 40 min (dashboard.SGT_VERIFY_WINDOW_S) + 25 min of
+# Host checks for up to 50 min (dashboard.SGT_VERIFY_WINDOW_S) + 25 min of
 # queue tolerance before the host picks the trigger up.
-SGT_IPC_DEADLINE_S = 40 * 60 + 25 * 60
+SGT_IPC_DEADLINE_S = 50 * 60 + 25 * 60
 
 
 def _scc_file_ipc_sgt_verify(pod_id: str, sa_org_id: str, log) -> tuple:
@@ -564,7 +564,7 @@ def _scc_file_ipc_sgt_verify(pod_id: str, sa_org_id: str, log) -> tuple:
     _trigger_path.write_text(json.dumps({
         "pod_id": pod_id, "sa_org_id": sa_org_id, "ts": _t.time(),
     }))
-    log("SGT verify trigger written — host checks every 5 min for up to 40 min until SGTs appear...")
+    log("SGT verify trigger written — host checks every 5 min for up to 50 min until SGTs appear...")
     # 2700s. The host half (dashboard.py _host_sgt_verify) checks at 5, 10, 15
     # and 20 min, so its own work fits inside the old 1800s budget — the thing
     # 1800s did NOT cover is the wait to be picked up at all. That watcher is a
@@ -576,10 +576,10 @@ def _scc_file_ipc_sgt_verify(pod_id: str, sa_org_id: str, log) -> tuple:
     # 14:08:24 (25m46s of queue), container quit at 14:12:38 having allowed the
     # host 4 of its 20 minutes. The SGTs were found at 14:13:38, 60s later.
     #
-    # 40 min of host schedule (raised from 20 on 2026-12-07: eight PODs had
-    # their SGTs ~35 min in) + 25 min of queue tolerance. Keep in step with
+    # 50 min of host schedule (raised from 20 on 2026-12-07: eight PODs had
+    # their SGTs ~35 min in; to 50 on 2026-12-21: POD-1 ~43 min in) + 25 min of queue tolerance. Keep in step with
     # dashboard.SGT_VERIFY_WINDOW_S.
-    _deadline = _t.time() + 3900   # == SGT_IPC_DEADLINE_S (tested)
+    _deadline = _t.time() + 4500   # == SGT_IPC_DEADLINE_S (tested)
     while _t.time() < _deadline:
         if _result_path.exists():
             try:

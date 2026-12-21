@@ -8779,7 +8779,7 @@ SGT_MUST_HAVE = ("Production", "Main", "IoT")
 SGT_DUP_MARK = "WARN: duplicate SGTs"
 # How long _host_sgt_verify keeps checking. ise_integrations._scc_file_ipc_sgt_verify
 # waits this long PLUS its queue tolerance — keep the two in step.
-SGT_VERIFY_WINDOW_S = 40 * 60
+SGT_VERIFY_WINDOW_S = 50 * 60
 # Self-heal: at this check (15 min), if a must-have tag is still missing, re-run
 # ISE→SCC step 3 once. Both 2026-12-07 cases were cured by exactly that by
 # hand: POD-30 (ISE never went Active — step 3 clicked Activate on an empty
@@ -8901,7 +8901,7 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
                      skip_wait: bool = False, heal_fn=None) -> tuple:
     """Verify Production, Main and IoT SGTs reached Secure Access (ISE→SCC).
 
-    Checks every 5 min up to 40 min total (8 checks), stopping at the first
+    Checks every 5 min up to 50 min total (10 checks), stopping at the first
     pass. 20 min was too short: on 2026-12-07 eight PODs soft-failed at
     20 min and had their tags ~35 min later. If skip_wait=True, checks once,
     immediately (the Re-verify SGTs button).
@@ -8915,7 +8915,7 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
     import time as _t
     from playwright.sync_api import sync_playwright
 
-    MAX_WAIT    = 40 * 60   # 40 min total — must equal SGT_VERIFY_WINDOW_S (tested)
+    MAX_WAIT    = 50 * 60   # 50 min total — must equal SGT_VERIFY_WINDOW_S (tested)
     INTERVAL    = 5  * 60   # check every 5 min
     CHECKS      = MAX_WAIT // INTERVAL
 
@@ -8986,13 +8986,13 @@ def _host_sgt_verify(pod_id: str, sa_org_id: str, session_path: str, log_fn,
             log_fn(f"[sgt-verify] {'✓' if ok else '✗'} {msg}")
             return ok, msg
 
-        # ── Check every 5 min up to 40 min ───────────────────────────────────
+        # ── Check every 5 min up to 50 min ───────────────────────────────────
         log_fn(f"[sgt-verify] Checking every 5 min up to {MAX_WAIT // 60} min "
                f"({CHECKS} checks) for Production, Main, IoT...")
         start = _t.time()
         msg = "no check ran"
         heal = None
-        for check_num in range(1, CHECKS + 1):   # checks at 5, 10, ... 40 min
+        for check_num in range(1, CHECKS + 1):   # checks at 5, 10, ... 50 min
             next_check_at = check_num * INTERVAL
             # Wait with elapsed logging every 60s — no browser open meanwhile.
             while True:

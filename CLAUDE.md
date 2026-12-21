@@ -175,9 +175,9 @@ be named `ciscosdwan.cfg` in `bootflash:` root.
   covers the lower half of the Integration Catalog's Activate button; a centre click lands on the bar, ISE never
   fetches an OTP and steps 2/4 fail "Could not read OTP token". `_ise_dismiss_banners` (called from
   `_ise_dismiss_modal` and before each Activate) closes or hides small fixed bars at the bottom edge.
-- **SGT verify (ISE step 6)** checks Secure Access every 5 min for up to **40 min**
-  (`SGT_VERIFY_WINDOW_S`; container waits 65 min, `SGT_IPC_DEADLINE_S`). 20 min was too
-  short: on 2026-12-07 eight PODs had their tags only ~35 min in. **Pass = `Production`,
+- **SGT verify (ISE step 6)** checks Secure Access every 5 min for up to **50 min**
+  (`SGT_VERIFY_WINDOW_S`; container waits 75 min, `SGT_IPC_DEADLINE_S`). 20 min was too
+  short: on 2026-12-07 eight PODs had their tags only ~35 min in; 40 was ~3 min short on 2026-12-21. **Pass = `Production`,
   `Main` and `IoT` all present** (`SGT_MUST_HAVE`, exact label — `Production_Servers` is
   another tag); the total count no longer matters. It reads the FULL list by replaying
   the page's own API call (`management.api.umbrella.com/.../security_group_tag`, paged) —

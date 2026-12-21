@@ -77,7 +77,7 @@ def test_label_match_ignores_case_and_spaces():
 
 def test_container_waits_longer_than_the_host_window():
     import ise_integrations as ise
-    assert d.SGT_VERIFY_WINDOW_S == 40 * 60
+    assert d.SGT_VERIFY_WINDOW_S == 50 * 60
     assert ise.SGT_IPC_DEADLINE_S > d.SGT_VERIFY_WINDOW_S
 
 
