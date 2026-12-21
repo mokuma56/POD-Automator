@@ -4207,6 +4207,35 @@ def _scc_ise_row_count(page) -> int:
         return 0
 
 
+def _host_scc_open_automator(browser, mode, log_fn) -> tuple:
+    """SCC as the automator (Cloud Control SAML -> Security), for a POD in automator mode.
+
+    Returns (context, page, enterprise_id) like _host_scc_open. Raises on any failure, including a page that names
+    a different PseudoCo org: the caller then falls back to iDAC. No iDAC URL is read or stored here."""
+    import duo_scc as _ds
+    ctx = browser.new_context(viewport={"width": 1920, "height": 1080})
+    try:
+        page, eid = _ds.enter_scc(ctx, mode.org, mode.oc(), lambda m: log_fn(f"[scc-nav] {m}"))
+        page.set_default_timeout(30000)
+        names = set(re.findall(r"PseudoCo-(\d+)", page.inner_text("body") or ""))
+        if names and mode.org not in names:
+            raise RuntimeError(f"SCC names PseudoCo-{'/'.join(sorted(names))}, not PseudoCo-{mode.org}")
+        if not names:
+            log_fn(f"[scc-nav] SCC page does not name its org; trusting the PseudoCo-{mode.org} sign-in")
+        if not eid:
+            eid = page.evaluate("() => localStorage.getItem('enterpriseId') || ''") or ""
+        if not eid:
+            log_fn(f"[scc-nav] no SCC enterprise id on file for PseudoCo-{mode.org}")
+        log_fn(f"[scc-nav] SCC open as the automator for PseudoCo-{mode.org} (no iDAC)")
+        return ctx, page, eid
+    except BaseException:
+        try:
+            ctx.close()
+        except Exception as _ce:   # the context may already be gone with the browser
+            log_fn(f"[scc-nav] closing the automator context failed: {type(_ce).__name__}")
+        raise
+
+
 def _host_scc_open(browser, pod_id: str, log_fn, session_path: str = "") -> tuple:
     """Open an authenticated SCC session on the host. Returns (context, page, enterprise_id).
 
@@ -4227,6 +4256,17 @@ def _host_scc_open(browser, pod_id: str, log_fn, session_path: str = "") -> tupl
     Raises RuntimeError if no session can be established — an unusable session
     must not be returned as if it were fine.
     """
+    # One Lab orgs: the automator signs in through Cloud Control, no iDAC URL and no jump-host read
+    # (one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md step 3a). Any failure falls back to the iDAC path below.
+    import automator_mode as _am
+    _mode = _am.for_pod(pod_id, str(DB_PATH), log=log_fn)
+    if _mode:
+        try:
+            return _host_scc_open_automator(browser, _mode, log_fn)
+        except Exception as _ae:
+            log_fn(f"[scc-nav] automator sign-in failed ({type(_ae).__name__}: {str(_ae)[:160]}) "
+                   f"— falling back to iDAC")
+
     import re as _re
 
     idac = ""
