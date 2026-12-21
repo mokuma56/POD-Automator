@@ -29,3 +29,10 @@ def test_pdf_renders_with_and_without_users():
              "lab_users": g.lab_user_emails(R, "sjc", "05")},
             {"pod_id": "POD-2", "pod_number": "03", "session_id": "500070", "vpn_host": "h"}]
     assert g.generate_pdf(pods).startswith(b"%PDF")
+
+
+def test_seat_number_is_the_org_number():
+    assert g.seat_number("cisco-pseudoco-517--t90nv3.app.us.cdo.cisco.com") == "517"
+    assert g.seat_number("cisco-pseudoco-5001--abc.app.us.cdo.cisco.com") == "5001"
+    assert g.seat_number("") == ""
+    assert g.seat_number("some-other-org") == ""

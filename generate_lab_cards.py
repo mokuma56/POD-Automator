@@ -71,6 +71,14 @@ def lab_user_emails(ad_verify_result: str, pod_site: str, pod_number: str) -> li
     return out
 
 
+def seat_number(scc_org: str) -> str:
+    """The seat (lab-user-<n>) is the POD's PseudoCo org number: PseudoCo-517 -> "517".
+    Same rule as automator_mode, so the card and the automator agree; "" if not a PseudoCo org."""
+    from automator_mode import _ORG
+    m = _ORG.search(scc_org or "")
+    return m.group(1) if m else ""
+
+
 def _card_origin(idx):
     """Return (x, y) bottom-left of card at position idx (0-3, left-to-right, top-to-bottom)."""
     col = idx % COLS
@@ -114,11 +122,20 @@ def _draw_card(c: canvas.Canvas, idx: int, pod: dict):
     raw_id = pod.get('pod_id', '')
     # use AD-confirmed pod_number if available, fall back to pod_id
     pod_num = pod.get('pod_number', '') or raw_id.replace('POD-', '')
-    pills = [(f"POD {pod_num}", 13, 1.15 * inch),
-             (f"Session {pod.get('session_id') or '—'}", 10, 1.55 * inch)]
+    pills = [(f"POD {pod_num}", 12), (f"Session {pod.get('session_id') or '—'}", 10)]
     if pod.get("event_id"):
         # the event number is part of the lab logins, so it goes on the card
-        pills.append((f"Event {pod['event_id']}", 10, 1.45 * inch))
+        pills.append((f"Event {pod['event_id']}", 10))
+    seat = seat_number(pod.get("scc_org", ""))
+    if seat:
+        pills.append((f"Seat {seat}", 10))
+    # each pill fits its text; shrink the padding if four would overflow the card
+    gap, pad = 0.08 * inch, 0.30 * inch
+    widths = [c.stringWidth(t, FONT_BOLD, sz) for t, sz in pills]
+    room = w - 2 * PAD - gap * (len(pills) - 1)
+    if sum(widths) + pad * len(pills) > room:
+        pad = max(0.12 * inch, (room - sum(widths)) / len(pills))
+    pills = [(t, sz, tw + pad) for (t, sz), tw in zip(pills, widths)]
     px = x + PAD
     c.setStrokeColor(C_ACCENT)
     c.setLineWidth(1.1)
@@ -127,7 +144,7 @@ def _draw_card(c: canvas.Canvas, idx: int, pod: dict):
         c.setFillColor(C_TITLE)
         c.setFont(FONT_BOLD, size)
         c.drawCentredString(px + pw / 2, PILL_Y + (PILL_H - size * 0.72) / 2, label)
-        px += pw + 0.10 * inch
+        px += pw + gap
 
     # ── Field rows ────────────────────────────────────────────────────────
     FIELD_START_Y = PILL_Y - 0.10 * inch
