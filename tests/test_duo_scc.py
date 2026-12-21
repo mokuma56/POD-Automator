@@ -206,3 +206,13 @@ def test_foreign_binding_and_connected_count():
     assert duo_scc.foreign_binding("POD-18", [on]) == ""   # this Mac bound it: normal release path
     assert duo_scc.foreign_binding("", [off]) == ""        # nothing connected: first bind is fine
     assert duo_scc.foreign_binding("", []) == ""
+
+
+def test_ad_source_state():
+    # an AD auth source link -> ok
+    assert duo_scc.ad_source_state("/sso/authsources/DIABC", "Authentication Sources") == "ok"
+    # the tab rendered with no AD source (fresh org) -> none: release_prev may skip on a first bind
+    assert duo_scc.ad_source_state(None, "Single Sign-On\nAuthentication Sources\nAdd source") == "none"
+    # the page did not render -> unknown: never treated as "no binding"
+    assert duo_scc.ad_source_state(None, "") == "unknown"
+    assert duo_scc.ad_source_state("/somewhere/else", "Loading…") == "unknown"

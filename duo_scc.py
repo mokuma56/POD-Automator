@@ -522,14 +522,28 @@ _CLICK_TEXT_JS = """(label) => {
 }"""
 
 
+class NoAdSource(RuntimeError):
+    """The Duo SSO authentication-sources tab rendered and lists no Active Directory source (a fresh org)."""
+
+
+def ad_source_state(href, body: str) -> str:
+    """'ok' (href is an AD auth source), 'none' (the tab plainly rendered without one), else 'unknown'."""
+    if href and "/sso/authsources/" in href:
+        return "ok"
+    return "none" if re.search(r"authentication sources?", body or "", re.I) else "unknown"
+
+
 def _ad_source_path(page, host: str) -> str:
     page.goto(f"https://{host}/sso?selected_tab=authentication_sources", timeout=45000)
     page.wait_for_timeout(6000)
     href = page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
         .find(x => /^active directory$/i.test((x.innerText || '').trim())); return a ? a.getAttribute('href') : null; }""")
-    if not href or "/sso/authsources/" not in href:
-        raise RuntimeError("Active Directory auth source not listed under Duo SSO")
-    return href
+    state = ad_source_state(href, page.evaluate("() => document.body.innerText"))
+    if state == "ok":
+        return href
+    if state == "none":
+        raise NoAdSource("Active Directory auth source not listed under Duo SSO")
+    raise RuntimeError("Active Directory auth source not listed under Duo SSO (the page did not render)")
 
 
 def proxy_rows(page) -> tuple:
@@ -637,7 +651,14 @@ def run_card(pod_id: str, db_path: str, from_step: int = 0, log=None) -> tuple[b
 
     def s_release():
         prev = st["oc"].get("bound_pod") or ""
-        why = foreign_binding(prev, proxy_rows(need_page())[0])
+        try:
+            rows = proxy_rows(need_page())[0]
+        except NoAdSource:
+            if prev:
+                raise
+            # A fresh org: no AD auth source yet means no Auth Proxy can be bound anywhere.
+            return "skipped", "first bind: no Active Directory auth source in this Duo yet, nothing to release"
+        why = foreign_binding(prev, rows)
         if why:
             return False, why
         if not prev or prev == pod_id:
