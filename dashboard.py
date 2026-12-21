@@ -11896,6 +11896,8 @@ DASHBOARD_HTML = """
   .sum-ph-duo .sum-ph-lbl { color:#b39ddb; }
   .sum-ph-ise      { background:rgba(255,165,2,.10);  border:1px solid rgba(255,165,2,.30); }
   .sum-ph-ise .sum-ph-lbl { color:#ffa502; }
+  .sum-ph-duo-scc   { background:rgba(124,92,255,.12); border:1px solid rgba(124,92,255,.35); }
+  .sum-ph-duo-scc .sum-ph-lbl { color:#b39ddb; }
   .sum-dot { width:12px; height:12px; border-radius:50%; flex-shrink:0;
              display:flex; align-items:center; justify-content:center;
              font-size:7px; font-weight:700; line-height:1; }

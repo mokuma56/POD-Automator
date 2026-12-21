@@ -33,6 +33,13 @@ _SCC_SESSION_FILE = os.path.join(
 )
 
 
+def _mask_key(s) -> str:
+    """First 4 characters + "…" for a Duo key or id that reaches a log line or a
+    step result; "n/a" when empty."""
+    s = str(s or "")
+    return f"{s[:4]}…" if s else "n/a"
+
+
 def _scc_session_kwargs() -> dict:
     """Return storage_state kwarg for Playwright new_context() when a saved
     SCC session file exists.  Passing this skips Okta / Duo MFA on reuse."""
@@ -5175,7 +5182,7 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None, *,
             dirkey = href.rsplit("/", 1)[-1]
             page.goto(f"https://{host}{href}", wait_until="load", timeout=35_000)
             page.wait_for_timeout(6_000)
-            _log(f"sync page: {dirkey}")
+            _log(f"sync page: {_mask_key(dirkey)}")
 
             # Do NOT shortcut on org-wide group existence (checking
             # /admin/v1/groups for names like "IoT ...") — that endpoint lists
@@ -5370,8 +5377,8 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None, *,
         # the connection can be healthy while the sync still has no scope, and
         # Complete Setup stays disabled until at least one group is chosen.
         groups_ok = bool(picked.get("picked")) if href else False
-        detail = (f"AD directory sync Connected (ikey={ikey}, dc={AD_DC_IP}, "
-                  f"dirkey={dirkey or 'n/a'})")
+        detail = (f"AD directory sync Connected (ikey={_mask_key(ikey)}, "
+                  f"dc={AD_DC_IP}, dirkey={_mask_key(dirkey)})")
         if groups_ok and done in ("clicked", "already complete"):
             return True, (f"{detail} — groups {picked['picked']} selected, setup "
                           f"{'completed' if done == 'clicked' else 'already complete'}")
