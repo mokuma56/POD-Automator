@@ -4207,6 +4207,24 @@ def _scc_ise_row_count(page) -> int:
         return 0
 
 
+def _scc_live_enterprise_id(page, tries: int = 10) -> str:
+    """The enterprise id the SCC page is showing (localStorage, else the URL), "" if unreadable.
+    SCC keeps navigating after landing, so a read can hit a destroyed context: retry."""
+    for _ in range(tries):
+        try:
+            page.wait_for_load_state("load", timeout=30000)
+            r = page.evaluate("() => [localStorage.getItem('enterpriseId') || '', location.href]")
+            m = re.search(r"enterpriseId=([0-9a-fA-F-]{36})", r[1] or "")
+            v = (r[0] or "").strip() or (m.group(1) if m else "")
+            if v:
+                return v
+        except Exception as _e:   # navigation in progress; Playwright raises its own Error type
+            if "context was destroyed" not in str(_e) and "navigat" not in str(_e):
+                raise
+        page.wait_for_timeout(2000)
+    return ""
+
+
 def _host_scc_open_automator(browser, mode, log_fn) -> tuple:
     """SCC as the automator (Cloud Control SAML -> Security), for a POD in automator mode.
 
@@ -4220,12 +4238,16 @@ def _host_scc_open_automator(browser, mode, log_fn) -> tuple:
         names = set(re.findall(r"PseudoCo-(\d+)", page.inner_text("body") or ""))
         if names and mode.org not in names:
             raise RuntimeError(f"SCC names PseudoCo-{'/'.join(sorted(names))}, not PseudoCo-{mode.org}")
-        if not names:
-            log_fn(f"[scc-nav] SCC page does not name its org; trusting the PseudoCo-{mode.org} sign-in")
+        # The landing page rarely names its org, so the enterprise id SCC is actually showing is the check:
+        # the automator is admin in every One Lab org, and the SCC reset deletes things.
+        live = _scc_live_enterprise_id(page)
+        if not live:
+            raise RuntimeError("could not read the enterprise id SCC opened")
+        if eid and live != eid:
+            raise RuntimeError(f"SCC opened enterprise {live[:8]}…, PseudoCo-{mode.org} is {eid[:8]}…")
         if not eid:
-            eid = page.evaluate("() => localStorage.getItem('enterpriseId') || ''") or ""
-        if not eid:
-            log_fn(f"[scc-nav] no SCC enterprise id on file for PseudoCo-{mode.org}")
+            log_fn(f"[scc-nav] no SCC enterprise id on file for PseudoCo-{mode.org}; using the one SCC opened")
+        eid = live
         log_fn(f"[scc-nav] SCC open as the automator for PseudoCo-{mode.org} (no iDAC)")
         return ctx, page, eid
     except BaseException:

@@ -7,11 +7,14 @@ import duo_scc
 
 
 class Page:
-    def __init__(self, body="PseudoCo-510 Dashboard", ls=""):
+    def __init__(self, body="PseudoCo-510 Dashboard", ls="ent-510"):
         self.body, self.ls = body, ls
     def set_default_timeout(self, ms): pass
     def inner_text(self, sel): return self.body
-    def evaluate(self, js): return self.ls
+    url = "https://security.cisco.com/dashboard"
+    def evaluate(self, js): return [self.ls, self.url]
+    def wait_for_load_state(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
 
 
 class Ctx:
@@ -77,3 +80,25 @@ def test_not_automator_mode_goes_straight_to_idac(monkeypatch, logs):
     monkeypatch.setattr(d, "_db", no_db)
     with pytest.raises(Stop):
         d._host_scc_open(Browser(), "POD-45", logs.append)
+
+
+def test_other_enterprise_is_refused(monkeypatch, logs):
+    b = Browser()
+    monkeypatch.setattr(duo_scc, "enter_scc", lambda ctx, org, oc, log: (Page(body="", ls="ent-506"), oc["enterprise_id"]))
+    with pytest.raises(RuntimeError, match="enterprise"):
+        d._host_scc_open_automator(b, mode(), logs.append)
+    assert b.ctxs[0].closed
+
+
+def test_unreadable_enterprise_is_refused(monkeypatch, logs):
+    monkeypatch.setattr(duo_scc, "enter_scc", lambda ctx, org, oc, log: (Page(body="", ls=""), "ent-510"))
+    with pytest.raises(RuntimeError, match="could not read"):
+        d._host_scc_open_automator(Browser(), mode(), logs.append)
+
+
+def test_enterprise_from_url_when_local_storage_empty(monkeypatch, logs):
+    pg = Page(body="", ls="")
+    pg.url = "https://security.cisco.com/dashboard?enterpriseId=0123abcd-0000-0000-0000-000000000000"
+    monkeypatch.setattr(duo_scc, "enter_scc", lambda ctx, org, oc, log: (pg, ""))
+    _, _, eid = d._host_scc_open_automator(Browser(), mode(eid=""), logs.append)
+    assert eid.startswith("0123abcd")
