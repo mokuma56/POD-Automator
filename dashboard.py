@@ -731,6 +731,22 @@ def _clean_addons(raw) -> list:
     return wanted
 
 
+def _one_lab_duo_conflict(pod_id: str, addons: list) -> str:
+    """Non-empty when + Duo was asked for on a POD whose PseudoCo org is a One Lab org with DUO-SCC keys.
+
+    There the Duo card would build a throwaway session Duo through iDAC and repoint AD1's Auth Proxy away from
+    the org's persistent Duo; DUO-SCC does the same job as the automator. Refused, never silently swapped.
+    An org without DUO-SCC keys (5001 until TAC fixes its Duo) keeps the Duo card."""
+    if "duo" not in addons:
+        return ""
+    import automator_mode as _am
+    m = _am.for_pod(pod_id, str(DB_PATH))
+    if m and m.has_duo:
+        return (f"{pod_id} is on PseudoCo-{m.org}, a One Lab org with a persistent Duo: choose "
+                f"+ DUO-SCC (or + DUO-SCC + ISE) instead of + Duo")
+    return ""
+
+
 def _duoscc_summary(rows: dict, want: list) -> dict:
     """DUO-SCC steps → the duo_* fields the DUO dot and the DUO CONFIGURED tile read.
     rows = {step: (status, result)}. Same rule as the duo card: configured only when every step is done."""
@@ -1237,6 +1253,9 @@ def api_set_run_addons(pod_id):
         wanted = _clean_addons(data.get("addons"))
     except ValueError as e:
         return jsonify({"status": "error", "message": str(e)}), 400
+    _why = _one_lab_duo_conflict(pod_id, wanted)
+    if _why:
+        return jsonify({"status": "error", "message": _why}), 409
     conn = _db()
     try:
         conn.execute("UPDATE pods SET run_addons=? WHERE pod_id=?",
@@ -11302,6 +11321,10 @@ def api_run_pod_full(pod_id):
         finally:
             conn.close()
 
+    _why = _one_lab_duo_conflict(pod_id, addons)
+    if _why:
+        return jsonify({"status": "error", "message": _why}), 409
+
     if "duoscc" in addons:
         import duo_scc as _ds
         _why = _ds.duo_card_conflict(pod_id, str(DB_PATH))
@@ -13522,7 +13545,12 @@ async function saveRunAddons(sel) {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({addons})
     });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    if (!resp.ok) {
+      // A refusal (e.g. + Duo on a One Lab org) says why; show it, don't just revert.
+      const err = await resp.json().catch(() => null);
+      if (err && err.message) alert(err.message);
+      throw new Error('HTTP ' + resp.status);
+    }
     // Trust the server's echo rather than sel.value. The 5s poll can re-render
     // this row while the request is in flight, which detaches this element — so
     // stamping sel.value onto a detached node silently lost the save.
@@ -13667,11 +13695,19 @@ async function applyRunAllMode(sel) {
   const pods = (window._lastPods || []).map(p => p.pod_id);
   if (!pods.length) return;
   try {
-    await Promise.all(pods.map(pid =>
+    const resps = await Promise.all(pods.map(pid =>
       fetch('/api/pods/' + pid + '/run-addons', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({addons})
       })));
+    const refused = [];
+    for (const r of resps) {
+      if (!r.ok) {
+        const err = await r.json().catch(() => null);
+        refused.push((err && err.message) || ('HTTP ' + r.status));
+      }
+    }
+    if (refused.length) alert('Not applied to ' + refused.length + ' POD(s): ' + refused.join(' | '));
     // Same reason as saveRunAddons: addon_total is computed server-side, so
     // refetch rather than patching the cache.
     pods.forEach(pid => { delete _rowCache[pid]; });

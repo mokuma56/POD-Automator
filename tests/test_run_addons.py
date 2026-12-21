@@ -45,3 +45,32 @@ def test_duoscc_summary_drives_the_duo_dot():
     assert s["duo_configured"] == "" and s["duo_failed"] and s["duo_done"] == len(want) - 1
     s = d._duoscc_summary({"scope_check": ("completed", "ok")}, want)
     assert s["duo_configured"] == "" and s["duo_done"] == 1 and not s["duo_failed"]
+
+
+class _Mode:
+    def __init__(self, org, has_duo):
+        self.org, self.has_duo = org, has_duo
+
+
+def test_duo_card_refused_on_one_lab_org_with_duo_scc(monkeypatch):
+    import automator_mode
+    monkeypatch.setattr(automator_mode, "for_pod", lambda pod, db, log=None: _Mode("510", True))
+    why = d._one_lab_duo_conflict("POD-18", ["duo", "ise"])
+    assert "PseudoCo-510" in why and "DUO-SCC" in why
+    assert d._one_lab_duo_conflict("POD-18", ["duoscc", "ise"]) == ""
+    assert d._one_lab_duo_conflict("POD-18", ["ise"]) == ""
+
+
+def test_duo_card_allowed_without_duo_scc_keys_or_off_one_lab(monkeypatch):
+    import automator_mode
+    monkeypatch.setattr(automator_mode, "for_pod", lambda pod, db, log=None: _Mode("5001", False))
+    assert d._one_lab_duo_conflict("POD-60", ["duo"]) == ""
+    monkeypatch.setattr(automator_mode, "for_pod", lambda pod, db, log=None: None)
+    assert d._one_lab_duo_conflict("POD-45", ["duo"]) == ""
+
+
+def test_run_addons_endpoint_returns_the_reason(monkeypatch):
+    import automator_mode
+    monkeypatch.setattr(automator_mode, "for_pod", lambda pod, db, log=None: _Mode("510", True))
+    r = d.app.test_client().post("/api/pods/POD-18/run-addons", json={"addons": ["duo"]})
+    assert r.status_code == 409 and "DUO-SCC" in r.get_json()["message"]
