@@ -45,6 +45,32 @@ FONT_OBLIQ = "Helvetica-Oblique"
 FONT_MONO  = "Courier-Bold"
 
 
+LAB_USERS = ("kit", "lee", "pat", "nik")
+
+
+def lab_user_emails(ad_verify_result: str, pod_site: str, pod_number: str) -> list:
+    """[(user, email)] for Kit/Lee/Pat/Nik from THIS session's ad_verify result.
+
+    The addresses differ per POD and per session (kit@sjc05.corp.pseudoco.com on one,
+    kit@rtp16... on another), so they are never derived: ad_verify reads them from the
+    POD's own AD. An entry counts only when ad_verify marked it [OK] AND its subdomain is
+    this session's <site><pod number> (a result left from an earlier session would not
+    match). Anything else -> email "" (the card prints a dash, never a guess).
+    """
+    import re
+    found = {}
+    for name, email, status in re.findall(r"\b(\w+)=([\w.+-]+@[\w.-]+) \[(\w+)\]", ad_verify_result or ""):
+        found[name.lower()] = (email, status)
+    want = f"{(pod_site or '').lower()}{pod_number or ''}." if pod_number else ""
+    out = []
+    for u in LAB_USERS:
+        email, status = found.get(u, ("", ""))
+        domain = email.split("@", 1)[1].lower() if "@" in email else ""
+        ok = status == "OK" and want and domain.startswith(want) and email.lower().startswith(u + "@")
+        out.append((u.capitalize(), email if ok else ""))
+    return out
+
+
 def _card_origin(idx):
     """Return (x, y) bottom-left of card at position idx (0-3, left-to-right, top-to-bottom)."""
     col = idx % COLS
@@ -90,6 +116,9 @@ def _draw_card(c: canvas.Canvas, idx: int, pod: dict):
     pod_num = pod.get('pod_number', '') or raw_id.replace('POD-', '')
     pills = [(f"POD {pod_num}", 13, 1.15 * inch),
              (f"Session {pod.get('session_id') or '—'}", 10, 1.55 * inch)]
+    if pod.get("event_id"):
+        # the event number is part of the lab logins, so it goes on the card
+        pills.append((f"Event {pod['event_id']}", 10, 1.45 * inch))
     px = x + PAD
     c.setStrokeColor(C_ACCENT)
     c.setLineWidth(1.1)
@@ -102,7 +131,7 @@ def _draw_card(c: canvas.Canvas, idx: int, pod: dict):
 
     # ── Field rows ────────────────────────────────────────────────────────
     FIELD_START_Y = PILL_Y - 0.10 * inch
-    ROW_H = 0.285 * inch
+    ROW_H = 0.26 * inch
     LABEL_W = 1.05 * inch
 
     # (label, value, monospace?) — anything a student must type is monospace
@@ -143,6 +172,30 @@ def _draw_card(c: canvas.Canvas, idx: int, pod: dict):
         max_val_w = w - PAD - LABEL_W - PAD
         c.drawString(x + PAD + LABEL_W, text_y,
                      _truncate(c, str(value), font, size, max_val_w))
+
+    # ── Lab users (per POD and per session, from this POD's AD) ───────────
+    users = pod.get("lab_users") or [(u.capitalize(), "") for u in LAB_USERS]
+    U_ROW_H = 0.21 * inch
+    u_top = FIELD_START_Y - len(fields) * ROW_H
+    col_w = (w - PAD - LABEL_W - PAD) / 2
+    c.setStrokeColor(C_DIVIDER)
+    c.setLineWidth(0.5)
+    for r in range(2):
+        ry = u_top - (r + 1) * U_ROW_H
+        if ry < y + 0.28 * inch:
+            break
+        if r == 0:
+            c.setFillColor(C_LABEL)
+            c.setFont(FONT_REG, 8.5)
+            c.drawString(x + PAD, ry + (U_ROW_H - 8) / 2 + 1, "Lab Users")
+        for col in range(2):
+            name, email = users[r * 2 + col]
+            c.setFillColor(C_VALUE)
+            c.setFont(FONT_MONO, 7.5)
+            cx = x + PAD + LABEL_W + col * col_w
+            c.drawString(cx, ry + (U_ROW_H - 7.5) / 2 + 1,
+                         _truncate(c, email or f"{name}: —", FONT_MONO, 7.5, col_w - 0.06 * inch))
+        c.line(x + PAD / 2, ry, x + w - PAD / 2, ry)
 
     # ── CE Credits tagline ────────────────────────────────────────────────
     c.setFillColor(C_TAGLINE)
@@ -219,6 +272,7 @@ def _draw_summary_page(c: canvas.Canvas, pods: list, page_num: int, total_pages:
     cols = [
         ("POD #",       0.08),
         ("Session #",   0.12),
+        ("Event #",     0.10),
         ("CCO ID",      0.14),
         ("VPN Host",    0.30),
         ("VPN Username",0.18),
@@ -246,6 +300,7 @@ def _draw_summary_page(c: canvas.Canvas, pods: list, page_num: int, total_pages:
     row_fields = [
         lambda p: ("POD-" + p.get("pod_number")) if p.get("pod_number") else p.get("pod_id", ""),
         lambda p: p.get("session_id", ""),
+        lambda p: p.get("event_id", "") or "—",
         lambda p: p.get("assigned_to", "") or "—",
         lambda p: p.get("vpn_host", ""),
         lambda p: p.get("vpn_username", ""),
@@ -270,7 +325,7 @@ def _draw_summary_page(c: canvas.Canvas, pods: list, page_num: int, total_pages:
         for i, fn in enumerate(row_fields):
             val = str(fn(pod))
             # POD column bold; host/username/password monospace like the cards
-            font = FONT_BOLD if i == 0 else FONT_MONO if i >= 3 else FONT_REG
+            font = FONT_BOLD if i == 0 else FONT_MONO if i >= 4 else FONT_REG
             c.setFillColor(C_TITLE if i == 0 else C_VALUE)
             c.setFont(font, 9)
             val_str = _truncate(c, val, font, 9, col_widths[i] - COL_PAD * 2)
@@ -302,7 +357,8 @@ def generate_pdf(pods: list) -> bytes:
 
     pods: list of dicts with keys:
         pod_id, session_id, scc_org, assigned_to,
-        vpn_host, vpn_username, vpn_password
+        vpn_host, vpn_username, vpn_password, event_id (optional),
+        lab_users (optional, from lab_user_emails)
     Returns raw PDF bytes.
     """
     buf = io.BytesIO()

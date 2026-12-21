@@ -1039,6 +1039,8 @@ def api_generate_lab_pdf():
     wanted = [x.strip() for x in (request.args.get("pods") or "").split(",") if x.strip()]
     conn = _db()
     pods_raw = conn.execute("SELECT * FROM pods ORDER BY pod_id").fetchall()
+    ad_results = {r[0]: r[1] or "" for r in conn.execute(
+        "SELECT pod_id, result FROM pipeline_steps WHERE step_name='ad_verify'").fetchall()}
     conn.close()
     if wanted:
         pods_raw = [p for p in pods_raw if p["pod_id"] in set(wanted)]
@@ -1052,11 +1054,14 @@ def api_generate_lab_pdf():
             "pod_number":   p.get("pod_number", ""),
             "pod_site":     p.get("pod_site", ""),
             "session_id":   p.get("session_id", ""),
+            "event_id":     p.get("event_id", "") or "",
             "scc_org":      p.get("scc_org", ""),
             "assigned_to":  p.get("assigned_to", ""),
             "vpn_host":     p.get("vpn_host", ""),
             "vpn_username": p.get("vpn_user", ""),
             "vpn_password": p.get("vpn_pass", ""),
+            "lab_users":    generate_lab_cards.lab_user_emails(
+                ad_results.get(p.get("pod_id", ""), ""), p.get("pod_site", ""), p.get("pod_number", "")),
         })
     pdf_bytes = generate_lab_cards.generate_pdf(pods)
     return Response(
