@@ -731,6 +731,19 @@ def _clean_addons(raw) -> list:
     return wanted
 
 
+def _pod_scc_org(pod_id: str) -> str:
+    """pods.scc_org ("" until the pipeline's cdfmc_check fills it, or on DB trouble)."""
+    try:
+        conn = _db()
+        try:
+            row = conn.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    return ((row["scc_org"] if row else "") or "").strip()
+
+
 def _one_lab_duo_conflict(pod_id: str, addons: list) -> str:
     """Non-empty when + Duo was asked for on a POD whose PseudoCo org is a One Lab org with DUO-SCC keys.
 
@@ -11277,6 +11290,10 @@ def _run_full_automation(pod_id: str, addons: list, skip_preflight: bool = False
         _log("ABORTED — optional cards skipped because the pipeline did not succeed")
         return
 
+    _late = _one_lab_duo_conflict(pod_id, addons)   # scc_org is known only now, after cdfmc_check
+    if _late:
+        _log(f"Duo card skipped: {_late}")
+        addons = [a for a in addons if a != "duo"]
     if "duo" in addons:
         # Host-side Playwright: hold a slot for the whole card.
         with _duo_slot(_log):
@@ -11391,10 +11408,13 @@ def api_run_pod_full(pod_id):
     if "duoscc" in addons:
         import duo_scc as _ds
         _why = _ds.duo_card_conflict(pod_id, str(DB_PATH))
-        try:
-            _ds.load_org(_ds.org_for_pod(pod_id, str(DB_PATH)))
-        except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
-            _why = _why or f"DUO-SCC not set up for {pod_id}: {e}"
+        # A POD from a fresh event has no scc_org until the pipeline's cdfmc_check fills it, so its org
+        # cannot be checked yet: let it through; DUO-SCC's own scope_check refuses later if the org is not set up.
+        if not _why and _pod_scc_org(pod_id):
+            try:
+                _ds.load_org(_ds.org_for_pod(pod_id, str(DB_PATH)))
+            except (LookupError, FileNotFoundError, PermissionError, ValueError) as e:
+                _why = f"DUO-SCC not set up for {pod_id}: {e}"
         if _why:
             return jsonify({"status": "error", "message": _why}), 409
 

@@ -74,3 +74,42 @@ def test_run_addons_endpoint_returns_the_reason(monkeypatch):
     monkeypatch.setattr(automator_mode, "for_pod", lambda pod, db, log=None: _Mode("510", True))
     r = d.app.test_client().post("/api/pods/POD-18/run-addons", json={"addons": ["duo"]})
     assert r.status_code == 409 and "DUO-SCC" in r.get_json()["message"]
+
+
+@pytest.fixture
+def tmpdb(tmp_path, monkeypatch):
+    import sqlite3
+    p = tmp_path / "p.db"
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE pods (pod_id TEXT, run_addons TEXT, scc_org TEXT)")
+    c.execute("INSERT INTO pods VALUES ('POD-1', '', '')")
+    c.commit(); c.close()
+    def _db():
+        conn = sqlite3.connect(p); conn.row_factory = sqlite3.Row; return conn
+    monkeypatch.setattr(d, "_db", _db)
+    return p
+
+
+def _full_run(monkeypatch, scc_org, load_ok=True):
+    import duo_scc
+    monkeypatch.setattr(d, "_pod_scc_org", lambda pod: scc_org)
+    monkeypatch.setattr(duo_scc, "duo_card_conflict", lambda pod, db: "")
+    monkeypatch.setattr(duo_scc, "org_for_pod", lambda pod, db: "510")
+    def load(org):
+        if not load_ok:
+            raise FileNotFoundError("no DUO-SCC keys")
+        return {}
+    monkeypatch.setattr(duo_scc, "load_org", load)
+    monkeypatch.setattr(d, "_preflight_gate", lambda *a, **k: (False, "preflight stop"))
+    monkeypatch.setattr(d, "_preflight_remember", lambda *a, **k: None)
+    return d.app.test_client().post("/api/run-pod-full/POD-1", json={"addons": ["duoscc", "ise"]}).get_json()
+
+
+def test_fresh_pod_without_scc_org_may_ask_for_duoscc(monkeypatch, tmpdb):
+    r = _full_run(monkeypatch, "", load_ok=False)
+    assert r.get("preflight") == "blocked"           # got past the DUO-SCC check to the pre-check
+
+
+def test_known_org_without_duoscc_keys_is_refused(monkeypatch, tmpdb):
+    r = _full_run(monkeypatch, "cisco-pseudoco-510--x", load_ok=False)
+    assert "DUO-SCC not set up" in r["message"]
