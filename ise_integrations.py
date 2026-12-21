@@ -198,6 +198,58 @@ def _ise_api_put(path: str, body: dict, timeout: int = 15) -> tuple[bool, dict]:
 
 # ── ISE browser helpers ────────────────────────────────────────────────────────
 
+# ISE 3.5 pins an advisory bar to the bottom of every admin page (2026-12-21:
+# "Warning: Avoid installing or upgrading to ISE 3.5 Patch 5 due to a known issue
+# (CSCwy54864)"). It covers the lower half of the Integration Catalog's Activate
+# button, so a click at the button's centre lands on the bar: ISE never requests an
+# OTP and the step fails with "Could not read OTP token" (POD-1, twice). Close it with
+# its own x; if it is still there, hide it. Only small fixed/sticky bars that sit at the
+# bottom edge and read "Warning:" (or name a CSC bug) are touched.
+_ISE_BANNER_JS = """() => {
+  const vh = window.innerHeight;
+  const re = /^\\s*warning:|known issue \\(CSC|avoid installing or upgrading to ISE/i;
+  const bars = new Set();
+  for (const el of document.querySelectorAll('body *')) {
+    const t = el.innerText || '';
+    if (!t || t.length > 400 || !re.test(t) || !el.getClientRects().length) continue;
+    let c = el;
+    while (c && c !== document.body) {
+      const pos = getComputedStyle(c).position;
+      if (pos === 'fixed' || pos === 'sticky') break;
+      c = c.parentElement;
+    }
+    if (!c || c === document.body) continue;
+    const r = c.getBoundingClientRect();
+    if (r.height > 160 || r.bottom < vh - 40 || (c.innerText || '').length > 600) continue;
+    bars.add(c);
+  }
+  let n = 0;
+  for (const c of bars) {
+    const x = c.querySelector('button[aria-label*="close" i], [aria-label*="dismiss" i], '
+      + 'button[title*="close" i], [title*="close" i], .close, [class*="close" i]');
+    if (x) { try { x.click(); } catch (e) {} }
+    if (c.isConnected && c.getClientRects().length) {
+      c.style.display = 'none';
+      c.style.pointerEvents = 'none';
+    }
+    n++;
+  }
+  return n;
+}"""
+
+
+async def _ise_dismiss_banners(page) -> int:
+    """Close or hide ISE's bottom advisory bar (see _ISE_BANNER_JS). Returns how many."""
+    try:
+        n = await page.evaluate(_ISE_BANNER_JS)
+        if n:
+            await page.wait_for_timeout(300)
+        return n or 0
+    except Exception as e:
+        print(f"[ise] banner dismiss skipped: {type(e).__name__}", flush=True)
+        return 0
+
+
 async def _ise_dismiss_modal(page):
     """Clear anything that would intercept clicks: the post-login Bootstrap modal
     AND any leftover Dijit dialog underlay.
@@ -287,6 +339,7 @@ async def _ise_dismiss_modal(page):
     except Exception:
         pass
 
+    await _ise_dismiss_banners(page)
     await page.wait_for_timeout(300)
 
 
@@ -3524,6 +3577,8 @@ async def _phase_ise_cdfmc_integrate_async(pod_id: str, creds: dict, session_pat
                             log(f"  page: {l[:100]}")
             except Exception:
                 pass
+            if await _ise_dismiss_banners(page):
+                log("Closed ISE advisory bar over Activate")
             activated = False
             for act_sel in [
                 'button:has-text("Activate")',
@@ -4168,6 +4223,8 @@ async def _phase_ise_scc_deactivate_reactivate_async(pod_id: str, creds: dict, s
             await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             await page.wait_for_timeout(1000)
 
+            if await _ise_dismiss_banners(page):
+                log("Closed ISE advisory bar over Activate")
             log("Clicking Activate")
             reactivated = False
             for ra_sel in [
