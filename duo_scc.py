@@ -533,11 +533,22 @@ def ad_source_state(href, body: str) -> str:
     return "none" if re.search(r"authentication sources?", body or "", re.I) else "unknown"
 
 
-def _ad_source_path(page, host: str) -> str:
+_AD_LINK_JS = """() => { const a = Array.from(document.querySelectorAll('a'))
+    .find(x => /^active directory$/i.test((x.innerText || '').trim())); return a ? a.getAttribute('href') : null; }"""
+
+
+def _ad_source_path(page, host: str, settle_s: int = 20) -> str:
     page.goto(f"https://{host}/sso?selected_tab=authentication_sources", timeout=45000)
     page.wait_for_timeout(6000)
-    href = page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
-        .find(x => /^active directory$/i.test((x.innerText || '').trim())); return a ? a.getAttribute('href') : null; }""")
+    # The tab label renders before the source list. Keep looking for the AD link for settle_s more
+    # seconds, so a slow list is never read as "no AD source" (which would let release_prev skip
+    # the foreign-binding check on a Mac with no local binding).
+    href = page.evaluate(_AD_LINK_JS)
+    for _ in range(settle_s // 2):
+        if href:
+            break
+        page.wait_for_timeout(2000)
+        href = page.evaluate(_AD_LINK_JS)
     state = ad_source_state(href, page.evaluate("() => document.body.innerText"))
     if state == "ok":
         return href

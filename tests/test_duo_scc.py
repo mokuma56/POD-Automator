@@ -216,3 +216,26 @@ def test_ad_source_state():
     # the page did not render -> unknown: never treated as "no binding"
     assert duo_scc.ad_source_state(None, "") == "unknown"
     assert duo_scc.ad_source_state("/somewhere/else", "Loading…") == "unknown"
+
+
+class _SlowListPage:
+    """Duo SSO page whose tab label is there at once but whose AD link appears only on the 4th look."""
+    def __init__(self, appear_on=4):
+        self.looks, self.appear_on, self.url = 0, appear_on, "https://admin-x.duosecurity.com/sso"
+    def goto(self, *a, **k): pass
+    def wait_for_timeout(self, ms): pass
+    def evaluate(self, js):
+        if "innerText" in js and "querySelectorAll('a')" not in js:
+            return "Single Sign-On\nAuthentication Sources"
+        self.looks += 1
+        return "/sso/authsources/DIX" if self.looks >= self.appear_on else None
+
+
+def test_slow_ad_list_is_not_read_as_no_source():
+    assert duo_scc._ad_source_path(_SlowListPage(appear_on=4), "admin-x.duosecurity.com") == "/sso/authsources/DIX"
+
+
+def test_ad_list_that_never_shows_is_no_source():
+    import pytest
+    with pytest.raises(duo_scc.NoAdSource):
+        duo_scc._ad_source_path(_SlowListPage(appear_on=999), "admin-x.duosecurity.com")
