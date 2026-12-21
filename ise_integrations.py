@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from lab_secrets import LAB_PASS, CATC_USER, CATC_PASS  # noqa: E402  (.env, gitignored)
 import asyncio
+import os
 import datetime
 import json
 import re
@@ -5335,7 +5336,12 @@ async def _ise_teardown_async(pod_id: str, creds: dict, log,
             results.append(("ise", ok, msg))
 
             # ── 2. SCC: delete the integration rows ───────────────────────────
-            if not idac:
+            # One Lab PODs: the dashboard deletes them on the host as the automator after this
+            # container exits (the automator key never enters a container; dashboard.api_ise_teardown).
+            if os.environ.get("ISE_TEARDOWN_SCC_ON_HOST") == "1":
+                results.append(("scc", True, "SCC: delete runs on the host as the automator"))
+                log("  SCC: delete runs on the host as the automator")
+            elif not idac:
                 results.append(("scc", False, "SCC: no idac_url for this org — cannot log in"))
                 log("  SCC: no idac_url for this org — cannot log in")
             else:

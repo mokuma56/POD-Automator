@@ -102,3 +102,39 @@ def test_enterprise_from_url_when_local_storage_empty(monkeypatch, logs):
     monkeypatch.setattr(duo_scc, "enter_scc", lambda ctx, org, oc, log: (pg, ""))
     _, _, eid = d._host_scc_open_automator(Browser(), mode(eid=""), logs.append)
     assert eid.startswith("0123abcd")
+
+
+class _Proc:
+    returncode = 0
+    stdout = iter(["  ISE: Cisco Security Cloud deactivated\n"])
+    def wait(self): pass
+
+
+def _teardown(monkeypatch, mode_val):
+    import threading
+    calls = {}
+    monkeypatch.setattr(automator_mode, "for_pod", lambda *a, **k: mode_val)
+    monkeypatch.setattr(d.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "running"})())
+    monkeypatch.setattr(d.subprocess, "Popen", lambda args, **k: calls.setdefault("args", args) and _Proc())
+    monkeypatch.setattr(d, "_warn_if_image_stale", lambda pod: None)
+    monkeypatch.setattr(d, "_ensure_ise_table", lambda: None)
+    monkeypatch.setattr(d, "log", lambda pod, m: calls.setdefault("log", []).append(m))
+    monkeypatch.setattr(d, "_host_scc_delete_ise", lambda pod, lf: calls.setdefault("host", (True, "SCC: deleted 1")))
+    class T:
+        def __init__(self, target, daemon=None): self.t = target
+        def start(self): self.t()
+    monkeypatch.setattr(threading, "Thread", T)
+    rule = [r for r in d.app.url_map.iter_rules() if r.endpoint == "api_ise_teardown"][0].rule
+    d.app.test_client().post(rule.replace("<pod_id>", "POD-18"))
+    return calls
+
+
+def test_teardown_one_lab_pod_deletes_scc_rows_on_host(monkeypatch):
+    c = _teardown(monkeypatch, mode())
+    assert "ISE_TEARDOWN_SCC_ON_HOST=1" in c["args"] and "host" in c
+    assert any("OK: SCC: deleted 1" in m for m in c["log"])
+
+
+def test_teardown_other_pod_unchanged(monkeypatch):
+    c = _teardown(monkeypatch, None)
+    assert "ISE_TEARDOWN_SCC_ON_HOST=1" not in c["args"] and "host" not in c

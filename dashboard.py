@@ -4060,6 +4060,45 @@ def api_ise_reset(pod_id):
                                f"(integrations in ISE/SCC are untouched)"})
 
 
+def _host_scc_storage(pod_id: str, log_fn) -> tuple:
+    """Open SCC on the host (_host_scc_open: automator first, then iDAC) and hand back
+    (storage_state, enterprise_id), so async Playwright code (ise_integrations) can reuse the session."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            ctx, _page, eid = _host_scc_open(b, pod_id, log_fn)
+            state = ctx.storage_state()
+            ctx.close()
+        finally:
+            b.close()
+    return state, eid
+
+
+def _host_scc_delete_ise(pod_id: str, log_fn, count_only: bool = False) -> tuple:
+    """SCC half of the ISE teardown, on the host: delete every ISE/pxGrid integration row
+    (ise_integrations._scc_delete_ise_integrations, unchanged) in a context seeded from the host SCC session."""
+    import asyncio
+    import ise_integrations as _ii
+    state, eid = _host_scc_storage(pod_id, log_fn)
+
+    async def _go():
+        from playwright.async_api import async_playwright
+        async with async_playwright() as pw:
+            b = await pw.chromium.launch(headless=True)
+            try:
+                c = await b.new_context(storage_state=state, viewport={"width": 1920, "height": 1080})
+                pg = await c.new_page()
+                pg.set_default_timeout(30_000)
+                if count_only:
+                    n = await _ii._scc_count_ise_integrations(pg, eid)
+                    return True, f"SCC: {n} ISE row(s) present"
+                return await _ii._scc_delete_ise_integrations(pg, eid, log_fn)
+            finally:
+                await b.close()
+    return asyncio.run(_go())
+
+
 @app.route("/api/ise/teardown/<pod_id>", methods=["POST"])
 def api_ise_teardown(pod_id):
     """Actually remove the ISE integrations, for a clean-org re-test.
@@ -4081,11 +4120,15 @@ def api_ise_teardown(pod_id):
 
     _warn_if_image_stale(pod_id)
 
+    import automator_mode as _am
+    _mode = _am.for_pod(pod_id, str(DB_PATH))
+
     def _run():
         proc = subprocess.Popen([
             "docker", "run", "--rm",
             "--network", f"container:vpn-{pod_id}",
             "-e", f"POD_ID={pod_id}",
+            *(["-e", "ISE_TEARDOWN_SCC_ON_HOST=1"] if _mode else []),
             "-v", f"{os.path.abspath(DATA_DIR / 'data')}:/pipeline/host-data",
             "--entrypoint", "python3",
             "pod-automator:latest", "-u", "-c",
@@ -4100,6 +4143,13 @@ def api_ise_teardown(pod_id):
                 log(pod_id, f"[ise-teardown] {line}")
         proc.wait()
         log(pod_id, f"[ise-teardown] container exited (rc={proc.returncode})")
+        if _mode:
+            _tl = lambda m: log(pod_id, f"[ise-teardown] {m}")
+            try:
+                ok, msg = _host_scc_delete_ise(pod_id, _tl)
+            except Exception as e:   # Playwright/SCC failures take many shapes; reported, never swallowed
+                ok, msg = False, f"SCC: host delete failed: {type(e).__name__}: {str(e)[:200]}"
+            _tl(f"{'OK' if ok else 'FAIL'}: {msg}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"status": "started", "pod_id": pod_id})
