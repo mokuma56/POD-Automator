@@ -49,15 +49,19 @@ Never write a credential into this file, a commit message, or a log line.
 - `duo_scc.py` — 🔐 DUO-SCC tab: the persistent Duo enabled inside a PseudoCo SCC org (One Lab), bound per
   session to one POD's AD. Keys only in `~/.one_lab_automator/duo/<org>.json` (600), never `org_credentials`;
   the automator opens Duo through Cloud Control → Security → SCC → Launch Duo Admin Panel (form minted by
-  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (parked):
+  `automator_sso.py`). Plan + results: `one_lab_proctor/PLAN_DUO_SCC.md`; all cards via the automator (in progress, step 1 done 2026-12-21):
   `one_lab_proctor/PLAN_AUTOMATOR_ALL_CARDS.md`
 - `duo_scc_base.py` — DUO-SCC base setup, once per org (`uv run --with playwright python3 duo_scc_base.py 540 [541 …]`):
   automator → SCC → Launch Duo Admin Panel → creates the Admin API app → writes `duo/<org>.json` (600; org, admin_api,
   admin_host, app_url, created, enterprise_id; never bound_*). Refuses an existing file, a page that is not PseudoCo-<org>,
   ≠1 enterprise id, a Duo host another org file has, or an existing Admin API app.
-- `automator_sso.py` — automator sign-in (IdP-initiated SAML) for orgs under our IdP (510, 540–551). Generic code
+- `automator_sso.py` — automator sign-in (IdP-initiated SAML) for orgs under our IdP (all 55: 500–551, 5001–5003). Generic code
   only: the key, cert, `envs.json` and `automator.json` (email, IdP entity, Webex org) live in
   `~/.one_lab_automator/` (700/600). This repo is **public**: never put those identifiers or keys in it.
+- `automator_mode.py` — the per-POD gate for every card: `for_pod(pod_id, db)` → `Mode` (org, env, enterprise_id,
+  has_duo) when `pods.scc_org` is a PseudoCo org in `envs.json` and the key is on this Mac, else None = iDAC as before.
+  Never requires the Duo file (only Duo steps do). POD-45 never. Host only: in a container it answers None without
+  opening the DB.
 - `automator_bundle.py` — option B: `export` on the owner's Mac (passphrase typed in the terminal) → encrypted
   `.olab`; proctors import it in the home page **Automator Keys** panel under Org Credentials (localhost only, `/api/automator/import`) or with `import`. The DUO-SCC card only links there.
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines

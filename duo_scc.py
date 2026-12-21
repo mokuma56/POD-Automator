@@ -143,14 +143,9 @@ def save_org_field(org: str, **fields) -> None:
 
 
 def org_for_pod(pod_id: str, db_path: str) -> str:
-    with contextlib.closing(sqlite3.connect(db_path)) as c:
-        row = c.execute("SELECT scc_org FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
-    if not row:
-        raise LookupError(f"POD {pod_id} not found")
-    m = re.search(r"pseudoco-(\d+)", row[0] or "", re.I)
-    if not m:
-        raise LookupError(f"cannot derive the PseudoCo org from scc_org={row[0]!r}")
-    return m.group(1)
+    """POD -> PseudoCo org number; one rule for every card (automator_mode)."""
+    import automator_mode
+    return automator_mode.org_for_pod(pod_id, db_path)
 
 
 def duo_card_conflict(pod_id: str, db_path: str) -> str:
