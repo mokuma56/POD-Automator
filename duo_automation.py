@@ -926,7 +926,7 @@ def duo_admin_get_or_create_saml_app(
         for integ in integrations:
             if integ.get("type") == "sso_generic":
                 ikey = integ["integration_key"]
-                _log(f"existing SAML SP app found (ikey={ikey})")
+                _log(f"existing SAML SP app found (ikey={_mask_key(ikey)})")
                 return ikey
     except Exception as e:
         _log(f"WARN: Admin API integration list failed: {e}")
@@ -954,7 +954,7 @@ def duo_admin_get_or_create_saml_app(
             f"(HTTP {r.status_code})"
         )
     ikey = m.group(1)
-    _log(f"created SAML SP app (ikey={ikey})")
+    _log(f"created SAML SP app (ikey={_mask_key(ikey)})")
     return ikey
 
 
@@ -1353,7 +1353,7 @@ def duo_sa_configure_headless(
                 all_types.append(t)
                 if t in ("sso_generic", "sso", "generic_sso", "saml_sp"):
                     app_ikey = integ["integration_key"]
-                    _log(f"found SAML app ikey={app_ikey} (type={t})")
+                    _log(f"found SAML app ikey={_mask_key(app_ikey)} (type={t})")
                     break
             if not app_ikey:
                 _log(f"integration types found: {list(set(all_types))}")
@@ -1367,7 +1367,7 @@ def duo_sa_configure_headless(
             _log(f"WARN: Admin API integration list failed: {e}")
 
     if app_ikey:
-        results.append(f"SAML app ikey={app_ikey}")
+        results.append(f"SAML app ikey={_mask_key(app_ikey)}")
     else:
         results.append("WARN: no SAML app found — create sso_generic integration in Duo Admin")
 
@@ -1483,7 +1483,7 @@ def duo_sa_configure_headless(
             pod_id, db_path, log=_log
         )
         if _enroll_ok:
-            results.append(f"authproxyctl enroll OK (rikey={_enroll_msg})")
+            results.append(f"authproxyctl enroll OK (rikey={_mask_key(_enroll_msg)})")
         else:
             _log(f"WARN: authproxyctl enroll failed: {_enroll_msg}")
             results.append(f"authproxyctl enroll failed: {_enroll_msg}")
@@ -2944,7 +2944,7 @@ def _pw_create_admin_api_app(page, admin_host: str, log=None) -> dict:
             f"could not harvest Admin API credentials "
             f"(ikey={bool(ikey)}, skey_len={len(skey)}, host={bool(host)})"
         )
-    _log(f"harvested ikey={ikey} skey({len(skey)}) host={host}")
+    _log(f"harvested ikey={_mask_key(ikey)} skey({len(skey)}) host={host}")
     return {"ikey": ikey, "skey": skey, "host": host}
 
 
@@ -3175,7 +3175,7 @@ def duo_passkey_bootstrap(pod_id: str, db_path: str, log=None) -> tuple[bool, st
                             "WHERE org_number=?", (hwm, org_num))
                     return True, (f"org {org_num}: admin activated + passkey "
                                   f"enrolled (admin={email}) — kept existing "
-                                  f"Admin API app ikey={oc['duo_ikey']}")
+                                  f"Admin API app ikey={_mask_key(oc['duo_ikey'])}")
                 _why = _why or (f"its org has {len(_admins)} admin(s) and not {email}")
                 _log(f"org {org_num}: stored Admin API app {oc['duo_ikey']} "
                      f"({oc['duo_host']}) belongs to a previous Duo org — {_why}. "
@@ -3200,7 +3200,7 @@ def duo_passkey_bootstrap(pod_id: str, db_path: str, log=None) -> tuple[bool, st
                     (api["ikey"], api["skey"], api["host"], hwm, org_num),
                 )
             return True, (f"org {org_num} bootstrapped — admin={email} "
-                          f"ikey={api['ikey']} host={api['host']}")
+                          f"ikey={_mask_key(api['ikey'])} host={api['host']}")
         finally:
             browser.close()
 
@@ -3744,7 +3744,7 @@ def duo_setup_secure_access_app(pod_id: str, db_path: str, log=None) -> tuple[bo
                  "UPDATE org_credentials SET duo_saml_app_ikey=?, "
                  "updated_at=datetime('now') WHERE org_number=?",
                  (app_ikey, org_num), duo_saml_app_ikey=app_ikey)
-        _log(f"stored duo_saml_app_ikey={app_ikey}")
+        _log(f"stored duo_saml_app_ikey={_mask_key(app_ikey)}")
 
         # ── Single Sign-On tab: enable the app for all users ──────────────────
         # Lab guide section 4: "In the User access section, click the radio
@@ -5061,7 +5061,7 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None, *,
         if not (ikey and skey and apih):
             return False, (f"could not capture directory-sync credentials "
                            f"(ikey={bool(ikey)} skey={len(skey)} host={bool(apih)})")
-        _log(f"directory-sync ikey={ikey} host={apih}")
+        _log(f"directory-sync ikey={_mask_key(ikey)} host={apih}")
 
         # ── Rewrite [cloud] on AD1 with THESE keys, then restart the proxy ────
         ws = _winrm_connect_for_pod(pod_id, log=_log)
@@ -5162,7 +5162,7 @@ def duo_setup_external_directory(pod_id: str, db_path: str, log=None, *,
         connected = "Not connected" not in body and "Connected" in body
         _log(f"connection status: {'Connected' if connected else 'Not connected'}")
         if not connected:
-            return False, (f"AD connection configured (ikey={ikey}) but status is "
+            return False, (f"AD connection configured (ikey={_mask_key(ikey)}) but status is "
                            f"NOT connected — check the proxy log on AD1 for an LDAP "
                            f"bind failure")
 
@@ -8370,7 +8370,7 @@ def duo_authproxy_enroll_and_update(
         return False, "authproxy_cfg not set in DB — complete step 2 first"
 
     # ── 2. Fetch SAML app secret_key from Duo Admin API ───────────────────────
-    _log(f"fetching SAML app secret_key from Duo Admin API (ikey={app_ikey}) ...")
+    _log(f"fetching SAML app secret_key from Duo Admin API (ikey={_mask_key(app_ikey)}) ...")
     try:
         resp = _duo_request(duo_ikey, duo_skey, duo_host,
                             "GET", f"/admin/v1/integrations/{app_ikey}")
