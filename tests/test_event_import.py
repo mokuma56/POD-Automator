@@ -37,6 +37,7 @@ def _parse(text, start_pod=1):
 def test_vpn_host_from_session_prefix():
     assert d._vpn_host_for_session("1360503") == RTP
     assert d._vpn_host_for_session(" 4123456") == SJC
+    assert d._vpn_host_for_session("5012345") == SJC   # SJC rolled over to 5…
     assert d._vpn_host_for_session("7123456") == ""
     assert d._vpn_host_for_session("") == ""
 
@@ -86,7 +87,8 @@ def client(tmp_path, monkeypatch):
     conn = sqlite3.connect(db)
     conn.execute("""CREATE TABLE pods (pod_id TEXT PRIMARY KEY, status TEXT, device_data TEXT,
         router_serial TEXT, vpn_host TEXT, vpn_user TEXT, vpn_pass TEXT, router_ip TEXT,
-        session_id TEXT, assigned_to TEXT, notes TEXT, updated_at TEXT)""")
+        session_id TEXT, assigned_to TEXT, notes TEXT, updated_at TEXT,
+        event_id TEXT DEFAULT '', event_meta TEXT DEFAULT '')""")
     conn.execute("CREATE TABLE pipeline_steps (pod_id TEXT, step TEXT)")
     conn.execute("INSERT INTO pipeline_steps VALUES ('POD-3', 'old')")
     conn.commit(); conn.close()

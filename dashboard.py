@@ -9643,12 +9643,13 @@ def api_ssh_terminal(pod_id, ip):
 VPN_HOST_BY_SESSION_PREFIX = {
     "1": "dcloud-rtp-anyconnect.cisco.com",
     "4": "dcloud-sjc-anyconnect.cisco.com",
+    "5": "dcloud-sjc-anyconnect.cisco.com",   # SJC session IDs rolled over from 4… to 5… (2026-12-21)
 }
 DEFAULT_ROUTER_IP = "198.18.133.25"  # all PODs share the same router IP, isolated by per-POD VPN
 
 
 def _vpn_host_for_session(session_id):
-    """RTP for session IDs starting with 1, SJC for 4, '' when unknown."""
+    """RTP for session IDs starting with 1, SJC for 4 or 5, '' when unknown."""
     return VPN_HOST_BY_SESSION_PREFIX.get((session_id or "").strip()[:1], "")
 
 
@@ -9715,7 +9716,7 @@ def _parse_event_rows(fieldnames, rows, start_pod=1):
         vpn_host = _get(row, vpn_host_col) or _vpn_host_for_session(session_id)
         if not vpn_host:
             warnings.append(f"POD-{pod_num}: no VPN host — session ID "
-                            f"'{session_id}' does not start with 1 (RTP) or 4 (SJC)")
+                            f"'{session_id}' does not start with 1 (RTP) or 4/5 (SJC)")
         records.append({
             "pod_id": f"POD-{pod_num}",
             "session_id": session_id,
@@ -9955,7 +9956,7 @@ def add_single_pod():
     vpn_host = str(data.get("vpn_host", "")).strip() or _vpn_host_for_session(session_id)
     if not vpn_host:
         return jsonify({"error": f"Session ID '{session_id}' does not start with 1 (RTP) "
-                                 f"or 4 (SJC) — enter the VPN host"}), 400
+                                 f"or 4/5 (SJC) — enter the VPN host"}), 400
     router_serial = str(data.get("router_serial", "")).strip()
     rec = {
         "pod_id": f"POD-{int(pod_num)}",
@@ -11896,7 +11897,7 @@ DASHBOARD_HTML = """
         <input type="file" id="file-input" accept=".csv" onchange="handleFile(this.files[0])">
       </div>
       <div style="display:flex;gap:6px;align-items:center;margin-top:6px;font-size:11px;color:#8899aa;">
-        <label for="start-pod-input" title="Raw dCloud exports have no POD column: sessions are numbered from here in session-ID order. Session IDs starting with 1 get the RTP VPN, 4 the SJC VPN.">Start at POD #</label>
+        <label for="start-pod-input" title="Raw dCloud exports have no POD column: sessions are numbered from here in session-ID order. Session IDs starting with 1 get the RTP VPN, 4 or 5 the SJC VPN.">Start at POD #</label>
         <input id="start-pod-input" type="number" min="1" value="1" style="width:56px;background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:4px 6px;font-size:11px;">
         <button onclick="toggleAddPodForm()" style="margin-left:auto;padding:4px 8px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">+ Add Single POD</button>
       </div>
@@ -12458,7 +12459,7 @@ async function handleFile(file) {
 
 function _apSite(sessionId) {
   const c = (sessionId || '').trim().charAt(0);
-  return c === '1' ? 'rtp' : c === '4' ? 'sjc' : '';
+  return c === '1' ? 'rtp' : (c === '4' || c === '5') ? 'sjc' : '';
 }
 
 function apUpdateVpnHint() {
