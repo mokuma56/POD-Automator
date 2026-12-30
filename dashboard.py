@@ -10354,8 +10354,8 @@ def api_vpn_connect(pod_id):
         return jsonify({"status": "error", "output": str(e)[:500]})
 
 SESSION_TABLES = ("pipeline_steps", "pipeline_logs", "scc_checklist",
-                  "fabric_steps", "sda_steps", "duo_steps", "ise_steps",
-                  "preflight_results", "cloudfabric_steps", "cloudfabric_devices")
+                  "fabric_steps", "sda_steps", "duo_steps", "duo_scc_steps",
+                  "ise_steps", "preflight_results", "cloudfabric_steps", "cloudfabric_devices")
 # failure_events is deliberately excluded: it is append-only history and
 # outliving the run that produced it is the whole point of it.
 
@@ -10565,6 +10565,9 @@ def delete_pod(pod_id):
     if pod_id in _DUO_INFLIGHT:
         _errors.append(f"the Duo card is still running for {pod_id} — it will "
                        f"re-create duo_steps rows after this delete")
+    if pod_id in _DUO_SCC_INFLIGHT:
+        _errors.append(f"the DUO-SCC card is still running for {pod_id} — it will "
+                       f"re-create duo_scc_steps rows after this delete")
 
     # Fault Lab faults are live Meraki config: put them back before the POD's
     # org mapping disappears with its row. A failed revert keeps its record.
@@ -11616,6 +11619,10 @@ def full_reset():
         _errors.append(f"Duo card still running for {sorted(_DUO_INFLIGHT)} — it "
                        f"writes duo_steps rows in this process and will re-create "
                        f"them after the wipe")
+    if _DUO_SCC_INFLIGHT:
+        _errors.append(f"DUO-SCC card still running for {sorted(_DUO_SCC_INFLIGHT)} — "
+                       f"it writes duo_scc_steps rows in this process and will "
+                       f"re-create them after the wipe")
 
     # ── 1b. Fault Lab: revert every live Meraki fault while the pods table can
     #        still map each POD to its org. Failed reverts keep their records.

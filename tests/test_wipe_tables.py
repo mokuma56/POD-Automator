@@ -104,3 +104,25 @@ def test_existing_tables_reflects_the_database():
     d = _import()
     conn = _db(["pods", "duo_steps"])
     assert d._existing_tables(conn) == {"pods", "duo_steps"}
+
+
+def test_every_step_table_is_wiped_with_the_session():
+    """duo_scc_steps was left out of SESSION_TABLES, so a deleted or re-imported
+    POD came back showing the previous session's DUO-SCC card as finished."""
+    import glob
+    import re
+    d = _import()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    created = set()
+    for path in glob.glob(os.path.join(root, "*.py")):
+        with open(path, encoding="utf-8") as f:
+            created |= set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+_steps)\b", f.read()))
+    assert "duo_scc_steps" in created
+    assert created <= set(d.SESSION_TABLES), created - set(d.SESSION_TABLES)
+
+
+def test_deleting_a_pod_clears_its_duo_scc_steps_only():
+    d = _import()
+    conn = _db(d.SESSION_TABLES)
+    d._delete_all_pod_data(conn, "POD-1")
+    assert [r[0] for r in conn.execute("SELECT pod_id FROM duo_scc_steps")] == ["POD-2"]
