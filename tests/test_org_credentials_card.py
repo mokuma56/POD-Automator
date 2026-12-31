@@ -118,3 +118,14 @@ def test_older_database_gains_the_card_columns():
     added = src[src.index("# Migration: add columns if upgrading"):src.index("# Global key-value config (CCO")]
     created = src[src.index("CREATE TABLE IF NOT EXISTS org_credentials"):src.index("# Migration: add columns")]
     assert all(k in added or k in created for k in d.ORG_CARD_FIELDS)
+
+
+def test_panel_matches_automator_keys():
+    h = d.DASHBOARD_HTML
+    pill = "border-radius:10px"
+    js = h[h.index("async function initOrgCredsList"):h.index("function toggleOrgCreds")]
+    assert "'PseudoCo-' + num" in js and "&#10003; " in js and "'ready: ' + n + ' orgs'" in js
+    css = h[h.index("  .org-card {"):h.index("  .org-card:hover")]
+    assert pill in css and "#00e68a" in css and "#0d5a3a" in css
+    for i in ("org-creds-hint", "org-creds-status"):
+        assert f'id="{i}"' in h

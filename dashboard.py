@@ -11773,7 +11773,9 @@ DASHBOARD_HTML = """
   .upload-zone:hover { border-color: #02c8ff; }
   .upload-zone.dragover { border-color: #00e68a; background: #0a1f3d; }
   .upload-zone input[type=file] { display: none; }
-  .org-card { background:#0d1e30; border:1px solid #1a3a5a; border-radius:6px; padding:10px 12px; cursor:pointer; transition:border-color 0.15s,background 0.15s; }
+  /* Org Credentials pills: same look as the Automator Keys ones, but clickable */
+  .org-card { padding:2px 8px; border-radius:10px; font-size:11px; border:1px solid #0d5a3a; color:#00e68a; cursor:pointer; }
+  .org-card.missing { border-color:#7a5200; color:#ffa502; }
   .org-card:hover { border-color:#02c8ff; }
   .org-card.selected { border-color:#02c8ff; background:#0a1f3a; }
   .upload-zone .hint { color: #667788; font-size: 12px; margin-top: 6px; }
@@ -12120,40 +12122,37 @@ DASHBOARD_HTML = """
 
    </div>
 
-   <!-- Org Credentials -->
+   <!-- Org Credentials: laid out like Automator Keys below -->
    <div class="upload-section" id="org-creds-section" style="margin-bottom:20px;padding:0;">
-     <!-- Collapsed header (always visible) -->
      <div id="org-creds-header" onclick="toggleOrgCreds()" style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;cursor:pointer;user-select:none;">
        <div style="display:flex;align-items:center;gap:10px;">
          <span id="org-creds-chevron" style="font-size:12px;color:#445566;transition:transform 0.2s;">&#9654;</span>
          <h3 style="margin:0;">Org Credentials</h3>
-         <span id="org-creds-count" style="font-size:11px;color:#445566;background:#0d1e30;border:1px solid #1a3a5a;border-radius:10px;padding:1px 8px;"></span>
+         <span id="org-creds-count" style="font-size:11px;color:#445566;background:#0d1e30;border:1px solid #1a3a5a;border-radius:10px;padding:1px 8px;">checking&hellip;</span>
        </div>
-       <span style="font-size:11px;color:#445566;">click to expand</span>
+       <span id="org-creds-hint" style="font-size:11px;color:#445566;">click to expand</span>
      </div>
-      <!-- Expandable body -->
-      <div id="org-creds-body" style="display:none;padding:0 16px 16px 16px;border-top:1px solid #1a2d4a;">
-        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 0 8px 0;">
+     <div id="org-creds-body" style="display:none;padding:12px 16px 16px 16px;border-top:1px solid #1a2d4a;font-size:12px;color:#8899aa;">
+       <div id="org-creds-status" style="margin-bottom:10px;"></div>
+       <div id="org-creds-list" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
          <a href="/api/org-credentials/export.csv" download style="padding:5px 12px;background:#0d1e30;border:1px solid #00e68a;color:#00e68a;border-radius:4px;cursor:pointer;font-size:11px;text-decoration:none;">&#8595; Export CSV</a>
          <label style="padding:5px 12px;background:#0d1e30;border:1px solid #ffa502;color:#ffa502;border-radius:4px;cursor:pointer;font-size:11px;">
            &#8593; Import CSV
            <input type="file" accept=".csv" style="display:none;" onchange="importOrgCsv(this)">
          </label>
-         <span id="org-import-status" style="font-size:11px;color:#667788;"></span>
          <button onclick="orgCredsNew()" style="padding:5px 12px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">+ New Org</button>
+         <span id="org-import-status" style="font-size:11px;color:#667788;"></span>
        </div>
-       <div id="org-creds-list" style="margin-bottom:10px;"></div>
-       <div id="org-new-row" style="display:none;margin-bottom:10px;">
-         <div style="display:flex;gap:8px;align-items:center;">
-           <input id="org-num-input" type="text" placeholder="Org number e.g. 5001"
-             style="background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:5px 8px;font-size:12px;width:150px;">
-           <button onclick="loadOrgCreds(document.getElementById('org-num-input').value.trim())"
-             style="padding:5px 10px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">Create / Load</button>
-           <button onclick="document.getElementById('org-new-row').style.display='none'"
-             style="padding:5px 10px;background:transparent;border:1px solid #334455;color:#667788;border-radius:4px;cursor:pointer;font-size:11px;">Cancel</button>
-         </div>
+       <div id="org-new-row" style="display:none;margin-top:10px;gap:8px;align-items:center;">
+         <input id="org-num-input" type="text" placeholder="Org number e.g. 5001"
+           style="background:#0a1625;border:1px solid #1a3a5a;color:#e0e8f0;border-radius:4px;padding:5px 8px;font-size:12px;width:150px;">
+         <button onclick="loadOrgCreds(document.getElementById('org-num-input').value.trim())"
+           style="padding:5px 10px;background:#0d1e30;border:1px solid #02c8ff;color:#02c8ff;border-radius:4px;cursor:pointer;font-size:11px;">Create / Load</button>
+         <button onclick="document.getElementById('org-new-row').style.display='none'"
+           style="padding:5px 10px;background:transparent;border:1px solid #334455;color:#667788;border-radius:4px;cursor:pointer;font-size:11px;">Cancel</button>
        </div>
-       <div id="org-creds-form" style="display:none;"></div>
+       <div id="org-creds-form" style="display:none;margin-top:12px;"></div>
      </div>
    </div>
 
@@ -14927,52 +14926,42 @@ function closeOrgCredsForm() {
 }
 
 async function initOrgCredsList() {
-  const listEl   = document.getElementById('org-creds-list');
-  const countEl  = document.getElementById('org-creds-count');
+  const listEl = document.getElementById('org-creds-list'), badge = document.getElementById('org-creds-count');
+  const status = document.getElementById('org-creds-status');
   if (!listEl) return;
+  let orgs;
   try {
     const r = await fetch('/api/org-credentials');
-    const orgs = await r.json();
-    // Always update the count badge regardless of panel state
-    if (countEl) countEl.textContent = orgs.length + ' org' + (orgs.length !== 1 ? 's' : '');
-    if (!orgs.length) {
-      listEl.innerHTML = '<div style="font-size:12px;color:#445566;padding:6px 0;">No orgs configured yet. Click <strong style="color:#02c8ff">+ New Org</strong> to add one.</div>';
-    } else {
-      let html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px;">';
-      orgs.forEach(o => {
-        const upd = (o.updated_at||'').substring(0,10);
-        const miss = o.missing || [];
-        const state = miss.length
-          ? '<div title="Missing: ' + escHtml(miss.join(', ')) + '" style="font-size:10px;color:#ffa502;margin-top:3px;">Missing ' + (miss.length === 1 ? escHtml(miss[0]) : miss.length + ' fields') + '</div>'
-          : '<div style="font-size:10px;color:#00e68a;margin-top:3px;">&#10003; Ready</div>';
-        const uuid = o.scc_org_uuid ? o.scc_org_uuid.substring(0,8) + '&hellip;' : '&mdash;';
-        html += '<div class="org-card" data-org="' + escHtml(o.org_number) + '">'
-          + '<div style="font-size:14px;font-weight:700;color:#02c8ff;">Org ' + escHtml(o.org_number) + '</div>'
-          + '<div style="font-size:10px;color:#556677;margin-top:3px;font-family:monospace;">' + uuid + '</div>'
-          + state
-          + '<div style="font-size:10px;color:#334455;margin-top:2px;">' + escHtml(upd) + '</div>'
-          + '</div>';
-      });
-      html += '</div>';
-      listEl.innerHTML = html;
-      setTimeout(() => {
-        listEl.querySelectorAll('.org-card').forEach(el => {
-          el.onclick = () => loadOrgCreds(el.dataset.org);
-        });
-      }, 0);
-    }
-  } catch(e) { listEl.innerHTML = ''; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    orgs = await r.json();
+  } catch (e) {
+    badge.textContent = 'unavailable'; badge.style.color = '#ff4757'; badge.style.borderColor = '#5a1a1a';
+    status.innerHTML = '<span style="color:#ff4757;">Could not load the orgs: ' + escHtml(e.message) + '</span>';
+    return;
+  }
+  const n = orgs.length, ready = orgs.filter(o => !o.missing.length).length, all = n > 0 && ready === n;
+  badge.textContent = !n ? 'no orgs: import the Org file' : all ? 'ready: ' + n + ' orgs' : ready + ' of ' + n + ' orgs ready';
+  badge.style.color = all ? '#00e68a' : n ? '#ffa502' : '#ff4757';
+  badge.style.borderColor = all ? '#0d5a3a' : n ? '#7a5200' : '#5a1a1a';
+  status.innerHTML = !n ? '<span style="color:#ff4757;">No orgs yet.</span> Import the Org file, or add one with + New Org.'
+    : (all ? '<span style="color:#00e68a;">All orgs ready.</span>'
+           : '<span style="color:#ffa502;">' + (n - ready) + ' not ready.</span> Hover over an orange org to see what is missing.')
+      + ' Click an org to view or edit it.';
+  listEl.innerHTML = orgs.map(o => {
+    const miss = o.missing.length > 0, num = escHtml(o.org_number);
+    return '<span class="org-card' + (miss ? ' missing' : '') + (window._currentEditOrg === o.org_number ? ' selected' : '') + '" data-org="' + num + '" title="'
+      + (miss ? 'Missing: ' + escHtml(o.missing.join(', ')) : 'all fields filled in') + '">' + (miss ? '&#10007; ' : '&#10003; ') + 'PseudoCo-' + num + '</span>';
+  }).join('');
+  listEl.querySelectorAll('.org-card').forEach(el => { el.onclick = () => loadOrgCreds(el.dataset.org); });
 }
 
 function toggleOrgCreds() {
-  const body    = document.getElementById('org-creds-body');
-  const chevron = document.getElementById('org-creds-chevron');
-  const hint    = document.querySelector('#org-creds-header span:last-child');
-  const open    = body.style.display === 'none';
-  body.style.display   = open ? 'block' : 'none';
-  chevron.style.transform = open ? 'rotate(90deg)' : '';
-  if (hint) hint.textContent = open ? 'click to collapse' : 'click to expand';
-  if (open && !document.querySelector('#org-creds-list .org-card')) initOrgCredsList();
+  const body = document.getElementById('org-creds-body');
+  const open = body.style.display === 'none';
+  body.style.display = open ? 'block' : 'none';
+  document.getElementById('org-creds-chevron').style.transform = open ? 'rotate(90deg)' : '';
+  document.getElementById('org-creds-hint').textContent = open ? 'click to collapse' : 'click to expand';
+  if (open) initOrgCredsList();
 }
 
 // ── Automator Keys panel ─────────────────────────────────────────────────────
