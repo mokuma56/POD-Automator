@@ -67,6 +67,11 @@ Never write a credential into this file, a commit message, or a log line.
   The manual ISE Teardown does its SCC delete on the host for those PODs (`_host_scc_delete_ise`, session handed to
   async Playwright as storage_state; container gets ISE_TEARDOWN_SCC_ON_HOST=1). Cloud Fabric stays on iDAC: the
   automator has no Meraki entry in Cloud Control (its Cloud Control email differs from its Meraki admin email).
+- `automator_sessions.py` — ends the automator's own Cloud Control sessions older than 60 min (at most every 30 min, from
+  `duo_scc.enter_scc`), and older than 15 min when Cisco answers `tokenlimit_reached` (650 open sessions per user:
+  Cloud Control just shows /login again). SCC survives its CC session ending. Test scripts that sign in many times
+  must go through `enter_scc` or clean up: 220 test sign-ins helped lock the automator out on 2026-12-31.
+- `duo_scc._open_security` retries a dead Security click once; screenshot `$TMPDIR/duo_scc_<org>_nosecurity.png`.
 - `automator_bundle.py` — option B: `export` on the owner's Mac (passphrase typed in the terminal) → encrypted
   `.olab`; proctors import it in the home page **Automator Keys** panel under Org Credentials (localhost only, `/api/automator/import`) or with `import`. The DUO-SCC card only links there.
 - `sda_fabric.py` / `evpn_fabric.py` — fabric deploy pipelines

@@ -207,35 +207,81 @@ def _topbar_click(page, label: str, wait_s: int = 45) -> None:
         page.wait_for_timeout(2000)
 
 
+CC_HOME = "https://cloud.cisco.com/home"
+
+
+def _open_security(ctx, pg, org: str, log, tries: int = 2):
+    """Click Security on Cloud Control's home page pg and return the page SCC opened in.
+
+    Now and then the click does nothing and Cloud Control stays on /home/assistant (POD-2, 2026-12-31: 1 of ~40
+    entries that run; the next one worked 18 s later), so reload home and click once more. A screenshot is
+    kept when the last try fails too."""
+    before = [p for p in ctx.pages if p is not pg]
+    mine = lambda: [p for p in ctx.pages if p not in before]
+    for attempt in range(1, tries + 1):
+        try:
+            _topbar_click(pg, "Security")
+            # Wait for SCC itself, not the sign-on hop: sign-on.security.cisco.com also contains
+            # "security.cisco.com".
+            for _ in range(30):
+                pg.wait_for_timeout(2000)
+                for p in reversed(mine()):
+                    if p.url.startswith("https://security.cisco.com/"):
+                        return p
+            why = f"Security did not open SCC ({mine()[-1].url.split('?')[0][:70]})"
+        except RuntimeError as e:  # _topbar_click: no Security item in the bar
+            why = str(e)
+        if attempt < tries:
+            log(f"{why}: reloading Cloud Control and trying again ({attempt + 1} of {tries})")
+            for p in mine():
+                if p is not pg:
+                    p.close()  # a half-open sign-on tab would be mistaken for SCC's
+            pg.goto(CC_HOME, timeout=90_000)
+            pg.wait_for_timeout(5000)
+    shot = Path(os.environ.get("TMPDIR", "/tmp")) / f"duo_scc_{org}_nosecurity.png"
+    with contextlib.suppress(Exception):
+        mine()[-1].screenshot(path=str(shot))
+    raise RuntimeError(f"{why}, {tries} tries (screenshot {shot})")
+
+
+def _cc_sign_in(pg, org: str) -> str:
+    """Post the automator's SAML form in pg and wait for Cloud Control home. "limit" = Cisco refused another
+    session; "" = anything else (the caller checks where pg ended up)."""
+    refused = []
+    watch = lambda r: refused.append(1) if "error=tokenlimit_reached" in r.url else None
+    pg.on("request", watch)
+    try:
+        pg.set_content(_mint_form(org))
+        for _ in range(25):
+            pg.wait_for_timeout(2000)
+            if refused:
+                return "limit"
+            if pg.url.startswith(CC_HOME):
+                break
+        return ""
+    finally:
+        pg.remove_listener("request", watch)
+
+
 def enter_scc(ctx, org: str, oc: dict, log):
     """Automator, inside an existing browser context: CC (SAML) → top-bar Security → SCC.
 
     Returns (scc_page, enterprise_id). A direct goto to security.cisco.com lands on Security Cloud
     Sign On, so SCC is entered through the CC top bar.
     """
-    form = _mint_form(org)
+    import automator_sessions
+    automator_sessions.housekeeping(ctx.browser, _mint_form(org), log)
     pg = ctx.new_page()
-    pg.set_content(form)
-    del form
-    for _ in range(25):
-        pg.wait_for_timeout(2000)
-        if pg.url.startswith("https://cloud.cisco.com/home"):
-            break
-    if not pg.url.startswith("https://cloud.cisco.com/home"):
-        raise RuntimeError(f"automator did not reach Cloud Control home ({pg.url[:70]})")
+    if _cc_sign_in(pg, org) == "limit":
+        log("the automator is at Cisco's limit of open sign-in sessions: ending old ones and trying again")
+        automator_sessions.housekeeping(ctx.browser, _mint_form(org), log, at_limit=True)
+        if _cc_sign_in(pg, org) == "limit":
+            raise RuntimeError("automator sign-in refused: too many open sessions (tokenlimit_reached), and ending "
+                               "the old ones did not help")
+    if not pg.url.startswith(CC_HOME):
+        raise RuntimeError(f"automator did not reach Cloud Control home ({pg.url.split('?')[0][:70]})")
     pg.wait_for_timeout(5000)
-    n0 = len(ctx.pages)
-    _topbar_click(pg, "Security")
-    # Wait for SCC itself, not the sign-on hop: sign-on.security.cisco.com also contains
-    # "security.cisco.com".
-    scc = pg
-    for _ in range(30):
-        pg.wait_for_timeout(2000)
-        scc = ctx.pages[-1]
-        if scc.url.startswith("https://security.cisco.com/") and len(ctx.pages) >= n0:
-            break
-    else:
-        raise RuntimeError(f"Security did not open SCC ({scc.url[:70]})")
+    scc = _open_security(ctx, pg, org, log)
     scc.wait_for_timeout(5000)
     log("SCC open as automator")
     return scc, oc.get("enterprise_id", "")
