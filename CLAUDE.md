@@ -77,6 +77,9 @@ Never write a credential into this file, a commit message, or a log line.
 - `generate_lab_cards.py` — reportlab PDF lab detail cards
 - `data/pod_state.db` — SQLite: `pods`, `pipeline_steps`, `pipeline_logs`, `upgrade_config`,
   `org_credentials`
+- Org Credentials card + Org file (CSV) = `ORG_CARD_FIELDS` in `dashboard.py` (8 fields; JS `ORG_FIELDS` must match, tested).
+  Blank never overwrites, one bad row imports nothing. Other `org_credentials` columns are run-built or inventory: do not
+  add them to the card or the Org file.
 
 Pipeline order: onboard (quickConnect) → license → associate → set variables → deploy →
 generate bootstrap → TFTP copy → controller-mode enable → verify tunnels → switch checks.

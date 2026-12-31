@@ -248,7 +248,10 @@ def _migrate():
                  "authproxy_blob_saved_at",
                  # Optional per-POD Meraki API key for the ISE TrustSec<->Meraki
                  # connection (cloud_fabric.py); falls back to MERAKI_API_KEY.
-                 "meraki_api_key"):
+                 "meraki_api_key",
+                 # Card / Org file columns (ORG_CARD_FIELDS) an older DB may lack.
+                 "meraki_org_id", "pxgrid_cloud_email", "pxgrid_cloud_password",
+                 "pxgrid_cloud_account"):
         try:
             conn.execute(f"ALTER TABLE org_credentials ADD COLUMN {_col} TEXT DEFAULT ''")
         except Exception:
@@ -10779,177 +10782,149 @@ def save_sa_keys(pod_id):
 
 # ── Org-level credentials (shared across all PODs of the same org) ────────────
 
+# What must be on file for an org before a POD can use it: the card's inputs and the Org file's columns.
+# Other org_credentials columns are written by the runs themselves (Duo card, iDAC) or by
+# scripts/import_org_sheet.py; they are neither typed by hand nor handed to other proctors.
+ORG_CARD_FIELDS = {
+    "sa_org_id": "Secure Access org ID",
+    "sa_api_key": "Secure Access key",
+    "sa_api_secret": "Secure Access secret",
+    "scc_org_uuid": "SCC org ID",
+    "pxgrid_cloud_email": "pxGrid email",
+    "pxgrid_cloud_password": "pxGrid password",
+    "pxgrid_cloud_account": "pxGrid account",
+    "meraki_org_id": "Meraki org ID",
+}
+ORG_CSV_COLS = ["org_number", *ORG_CARD_FIELDS]
+_ORG_FIELD_FORMAT = {
+    "org_number": (r"[0-9]{1,10}", "digits only"),
+    "sa_org_id": (r"[0-9]+", "digits only"),
+    # Excel turns an 18-digit Meraki id into 6.86236E+17 when it re-saves a CSV.
+    "meraki_org_id": (r"[0-9]+", "digits only"),
+    "scc_org_uuid": (r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", "a UUID"),
+}
+
+
+def _org_values(org_number: str, source: dict) -> dict:
+    """The card fields of source that are filled in. ValueError (never quoting a value) on a malformed one."""
+    values = {k: str(source.get(k) or "").strip() for k in ORG_CARD_FIELDS}
+    for k, v in {"org_number": org_number, **values}.items():
+        rule = _ORG_FIELD_FORMAT.get(k)
+        if rule and (v or k == "org_number") and not re.fullmatch(rule[0], v):
+            raise ValueError(f"org {org_number[:12]!r}: {ORG_CARD_FIELDS.get(k, 'org number')} must be {rule[1]}")
+    return {k: v for k, v in values.items() if v}
+
+
+def _upsert_org(conn, org_number: str, values: dict) -> None:
+    """Create the org if needed and set only the given fields; everything else on the row stays."""
+    conn.execute("INSERT OR IGNORE INTO org_credentials (org_number, updated_at) VALUES (?, datetime('now'))",
+                 (org_number,))
+    if values:
+        conn.execute("UPDATE org_credentials SET " + ", ".join(f"{k}=?" for k in values)
+                     + ", updated_at=datetime('now') WHERE org_number=?", [*values.values(), org_number])
+
+
 @app.route("/api/org-credentials", methods=["GET"])
 def list_org_credentials():
-    """List all org numbers that have credentials configured."""
+    """List all orgs with what each one still lacks (labels only, no secrets)."""
     conn = _db()
-    rows = conn.execute(
-        "SELECT org_number, duo_saml_app_ikey, updated_at FROM org_credentials ORDER BY CAST(org_number AS INTEGER)"
-    ).fetchall()
-    conn.close()
-    return jsonify([dict(r) for r in rows])
+    try:
+        rows = conn.execute("SELECT updated_at, " + ",".join(ORG_CSV_COLS)
+                            + " FROM org_credentials ORDER BY CAST(org_number AS INTEGER)").fetchall()
+    finally:
+        conn.close()
+    return jsonify([{"org_number": r["org_number"], "updated_at": r["updated_at"],
+                     "scc_org_uuid": r["scc_org_uuid"] or "",
+                     "missing": [label for k, label in ORG_CARD_FIELDS.items() if not (r[k] or "").strip()]}
+                    for r in rows])
 
 
 @app.route("/api/org-credentials/<org_number>", methods=["GET"])
 def get_org_credentials(org_number):
-    """Return all credentials for a given org number."""
+    """The card's fields for one org (blank when the org is not on file yet)."""
     conn = _db()
-    row = conn.execute(
-        "SELECT * FROM org_credentials WHERE org_number=?", (org_number,)
-    ).fetchone()
-    conn.close()
-    if not row:
-        return jsonify({"org_number": org_number, "duo_ikey": "", "duo_skey": "", "duo_host": "",
-                        "duo_saml_app_ikey": "",
-                        "scc_api_key": "", "scc_api_secret": "",
-                        "sa_org_id": "", "sa_api_key": "", "sa_api_secret": "",
-                        "scc_email": "", "scc_password": "", "authproxy_cfg": "",
-                        "sa_scim_token": "", "authproxy_enroll_blob": "",
-                        "authproxy_blob_saved_at": "",
-                        "pxgrid_cloud_email": "", "pxgrid_cloud_password": "",
-                        "pxgrid_cloud_account": ""})
-    return jsonify(dict(row))
+    try:
+        row = conn.execute("SELECT " + ",".join(ORG_CARD_FIELDS) + " FROM org_credentials WHERE org_number=?",
+                           (org_number,)).fetchone()
+    finally:
+        conn.close()
+    return jsonify({"org_number": org_number, **{k: (row[k] or "") if row else "" for k in ORG_CARD_FIELDS}})
 
 
 @app.route("/api/org-credentials/<org_number>", methods=["POST"])
 def save_org_credentials(org_number):
-    """Create or update credentials for a given org number.
-    Empty string values are ignored — existing DB values are preserved.
-    This prevents accidental wipes when password fields aren't visible in the form.
-    """
-    data = request.get_json(force=True)
+    """Create or update an org. A blank field is left as saved, so a form can never wipe one by accident."""
+    try:
+        values = _org_values(org_number, request.get_json(force=True) or {})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     conn = _db()
-    # For new orgs: insert with whatever values were provided (empty is fine as placeholder)
-    conn.execute("""
-        INSERT OR IGNORE INTO org_credentials (org_number, updated_at)
-        VALUES (?, datetime('now'))
-    """, (org_number,))
-    # For each field: only update if the submitted value is non-empty
-    fields = {
-        "duo_ikey":          data.get("duo_ikey", "").strip(),
-        "duo_skey":          data.get("duo_skey", "").strip(),
-        "duo_host":          data.get("duo_host", "").strip(),
-        "duo_saml_app_ikey": data.get("duo_saml_app_ikey", "").strip(),
-        "scc_api_key":       data.get("scc_api_key", "").strip(),
-        "scc_api_secret":    data.get("scc_api_secret", "").strip(),
-        "sa_org_id":         data.get("sa_org_id", "").strip(),
-        "sa_api_key":        data.get("sa_api_key", "").strip(),
-        "sa_api_secret":     data.get("sa_api_secret", "").strip(),
-        "scc_email":         data.get("scc_email", "").strip(),
-        "scc_password":      data.get("scc_password", "").strip(),
-        "authproxy_cfg":          data.get("authproxy_cfg", ""),  # preserve whitespace
-        "sa_scim_token":          data.get("sa_scim_token", "").strip(),
-        "authproxy_enroll_blob":  data.get("authproxy_enroll_blob", "").strip(),
-        "pxgrid_cloud_email":     data.get("pxgrid_cloud_email", "").strip(),
-        "pxgrid_cloud_password":  data.get("pxgrid_cloud_password", "").strip(),
-        "pxgrid_cloud_account":   data.get("pxgrid_cloud_account", "").strip(),
-    }
-    updates = {k: v for k, v in fields.items() if v != ""}
-    if updates:
-        set_clause = ", ".join(f"{k}=?" for k in updates)
-        conn.execute(
-            f"UPDATE org_credentials SET {set_clause}, updated_at=datetime('now') WHERE org_number=?",
-            list(updates.values()) + [org_number]
-        )
-    # If a new blob was submitted, stamp its individual save time so UI can warn when stale
-    if data.get("authproxy_enroll_blob", "").strip():
-        conn.execute(
-            "UPDATE org_credentials SET authproxy_blob_saved_at=datetime('now') WHERE org_number=?",
-            (org_number,)
-        )
-    conn.commit()
-    conn.close()
+    try:
+        _upsert_org(conn, org_number, values)
+        conn.commit()
+    finally:
+        conn.close()
     return jsonify({"status": "ok"})
-
-
-ORG_CSV_COLS = [
-    "org_number", "duo_ikey", "duo_skey", "duo_host",
-    "duo_saml_app_ikey",
-    "scc_api_key", "scc_api_secret",
-    "sa_org_id", "sa_api_key", "sa_api_secret",
-    "scc_email", "scc_password", "authproxy_cfg",
-    "sa_scim_token", "authproxy_enroll_blob",
-]
 
 
 @app.route("/api/org-credentials/export.csv")
 def export_org_credentials_csv():
-    """Download all org credentials as a CSV file."""
+    """The Org file handed to other proctors: every org with the card's fields. Contains secrets."""
     import csv, io
     conn = _db()
-    rows = conn.execute(
-        "SELECT " + ",".join(ORG_CSV_COLS) + " FROM org_credentials ORDER BY CAST(org_number AS INTEGER)"
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("SELECT " + ",".join(ORG_CSV_COLS)
+                            + " FROM org_credentials ORDER BY CAST(org_number AS INTEGER)").fetchall()
+    finally:
+        conn.close()
     buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=ORG_CSV_COLS)
-    w.writeheader()
-    for r in rows:
-        w.writerow(dict(r))
-    output = buf.getvalue()
-    return output, 200, {
+    w = csv.writer(buf)
+    w.writerow(ORG_CSV_COLS)
+    w.writerows([r[k] or "" for k in ORG_CSV_COLS] for r in rows)
+    return buf.getvalue(), 200, {
         "Content-Type": "text/csv",
         "Content-Disposition": "attachment; filename=org_credentials.csv",
+        "Cache-Control": "no-store",
     }
 
 
 @app.route("/api/org-credentials/import", methods=["POST"])
 def import_org_credentials_csv():
-    """Bulk upsert org credentials from an uploaded CSV file."""
+    """Upsert orgs from an Org file. Blank cells keep the saved value; unknown columns (older files carried
+    Duo session fields) are ignored. All or nothing: one bad row and no org is changed."""
     import csv, io
     f = request.files.get("file")
     if not f:
         return jsonify({"error": "No file uploaded"}), 400
     try:
-        text = f.read().decode("utf-8-sig")  # strip BOM if present
-        reader = csv.DictReader(io.StringIO(text))
-        # Validate header
-        missing = [c for c in ORG_CSV_COLS if c not in (reader.fieldnames or [])]
-        if missing:
-            return jsonify({"error": "Missing columns: " + ", ".join(missing)}), 400
-        conn = _db()
-        imported = 0
-        skipped = 0
+        reader = csv.DictReader(io.StringIO(f.read().decode("utf-8-sig")))
+        have = reader.fieldnames or []
+        if "org_number" not in have or not any(k in have for k in ORG_CARD_FIELDS):
+            return jsonify({"error": "Not an Org file: it needs org_number and at least one of "
+                                     + ", ".join(ORG_CARD_FIELDS)}), 400
+        orgs, skipped = [], 0
         for row in reader:
-            org_num = row.get("org_number", "").strip()
-            if not org_num:
+            org_num = (row.get("org_number") or "").strip()
+            if org_num:
+                orgs.append((org_num, _org_values(org_num, row)))
+            else:
                 skipped += 1
-                continue
-            conn.execute("""
-                INSERT INTO org_credentials
-                    (org_number, duo_ikey, duo_skey, duo_host,
-                     duo_saml_app_ikey,
-                     scc_api_key, scc_api_secret,
-                     sa_org_id, sa_api_key, sa_api_secret,
-                     scc_email, scc_password, authproxy_cfg, sa_scim_token, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
-                ON CONFLICT(org_number) DO UPDATE SET
-                    duo_ikey=excluded.duo_ikey, duo_skey=excluded.duo_skey, duo_host=excluded.duo_host,
-                    duo_saml_app_ikey=excluded.duo_saml_app_ikey,
-                    scc_api_key=excluded.scc_api_key, scc_api_secret=excluded.scc_api_secret,
-                    sa_org_id=excluded.sa_org_id, sa_api_key=excluded.sa_api_key, sa_api_secret=excluded.sa_api_secret,
-                    scc_email=excluded.scc_email,
-                    scc_password=excluded.scc_password,
-                    authproxy_cfg=excluded.authproxy_cfg,
-                    sa_scim_token=excluded.sa_scim_token,
-                    updated_at=datetime('now')
-            """, (
-                org_num,
-                row.get("duo_ikey", "").strip(), row.get("duo_skey", "").strip(), row.get("duo_host", "").strip(),
-                row.get("duo_saml_app_ikey", "").strip(),
-                row.get("scc_api_key", "").strip(), row.get("scc_api_secret", "").strip(),
-                row.get("sa_org_id", "").strip(), row.get("sa_api_key", "").strip(), row.get("sa_api_secret", "").strip(),
-                row.get("scc_email", "").strip(),
-                row.get("scc_password", "").strip(),
-                row.get("authproxy_cfg", "").strip(),
-                row.get("sa_scim_token", "").strip(),
-            ))
-            imported += 1
+    except (UnicodeDecodeError, csv.Error):
+        return jsonify({"error": "The file is not a readable CSV"}), 400
+    except ValueError as e:
+        return jsonify({"error": f"{e}. Nothing was imported."}), 400
+    conn = _db()
+    try:
+        for org_num, values in orgs:
+            _upsert_org(conn, org_num, values)
         conn.commit()
-        conn.close()
-        return jsonify({"status": "ok", "imported": imported, "skipped": skipped})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        conn.rollback()
+        return jsonify({"error": f"{type(e).__name__}: nothing was imported"}), 500
+    finally:
+        conn.close()
+    return jsonify({"status": "ok", "imported": len(orgs), "skipped": skipped,
+                    "not_in_file": [label for k, label in ORG_CARD_FIELDS.items() if k not in have]})
 
 
 @app.route("/api/global-config", methods=["GET"])
@@ -14944,8 +14919,6 @@ function escHtml(s) {
 
 // ── Org Credentials Management ───────────────────────────────────────────────
 
-// Returns an inline warning banner if the enrollment blob is stale (>24h).
-// savedAt is a SQLite datetime string 'YYYY-MM-DD HH:MM:SS' (UTC) or empty.
 function closeOrgCredsForm() {
   const formEl = document.getElementById('org-creds-form');
   if (formEl) formEl.style.display = 'none';
@@ -14953,20 +14926,6 @@ function closeOrgCredsForm() {
   window._currentEditOrg = null;
 }
 
-function blobAgeWarning(savedAt) {
-  if (!savedAt) return '<div style="font-size:11px;color:#f59e0b;background:#2a1a00;border:1px solid #f59e0b;border-radius:4px;padding:5px 9px;margin-bottom:5px;">&#9888; No save timestamp \u2014 paste a fresh blob from Duo Admin portal before running step 5.</div>';
-  const saved = new Date(savedAt.replace(' ', 'T') + 'Z');
-  if (isNaN(saved.getTime())) return '';
-  const ageH = (Date.now() - saved.getTime()) / 3600000;
-  if (ageH > 24) {
-    const d = Math.floor(ageH / 24), h = Math.round(ageH % 24);
-    return '<div style="font-size:11px;color:#f59e0b;background:#2a1a00;border:1px solid #f59e0b;border-radius:4px;padding:5px 9px;margin-bottom:5px;">'
-      + '&#9888; Blob is <b>' + d + 'd ' + h + 'h old</b> \u2014 one-time codes expire after first use. '
-      + 'Generate a new command: Duo Admin \u2192 SSO Settings \u2192 External Auth Sources \u2192 AD \u2192 Auth Proxy \u2192 Step 2 \u2192 Generate Command, paste here and Save before re-running step 5.'
-      + '</div>';
-  }
-  return '<div style="font-size:11px;color:#22c55e;margin-bottom:4px;">&#10003; Blob saved ' + Math.round(ageH) + 'h ago</div>';
-}
 async function initOrgCredsList() {
   const listEl   = document.getElementById('org-creds-list');
   const countEl  = document.getElementById('org-creds-count');
@@ -14982,10 +14941,15 @@ async function initOrgCredsList() {
       let html = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px;">';
       orgs.forEach(o => {
         const upd = (o.updated_at||'').substring(0,10);
-        const uuid = o.scc_org_uuid ? o.scc_org_uuid.substring(0,8) + '\u2026' : '\u2014';
+        const miss = o.missing || [];
+        const state = miss.length
+          ? '<div title="Missing: ' + escHtml(miss.join(', ')) + '" style="font-size:10px;color:#ffa502;margin-top:3px;">Missing ' + (miss.length === 1 ? escHtml(miss[0]) : miss.length + ' fields') + '</div>'
+          : '<div style="font-size:10px;color:#00e68a;margin-top:3px;">&#10003; Ready</div>';
+        const uuid = o.scc_org_uuid ? o.scc_org_uuid.substring(0,8) + '&hellip;' : '&mdash;';
         html += '<div class="org-card" data-org="' + escHtml(o.org_number) + '">'
           + '<div style="font-size:14px;font-weight:700;color:#02c8ff;">Org ' + escHtml(o.org_number) + '</div>'
-          + '<div style="font-size:10px;color:#556677;margin-top:3px;font-family:monospace;">' + escHtml(uuid) + '</div>'
+          + '<div style="font-size:10px;color:#556677;margin-top:3px;font-family:monospace;">' + uuid + '</div>'
+          + state
           + '<div style="font-size:10px;color:#334455;margin-top:2px;">' + escHtml(upd) + '</div>'
           + '</div>';
       });
@@ -15075,13 +15039,14 @@ async function importOrgCsv(input) {
       statusEl.style.color = '#ff4757'; statusEl.textContent = '\u2717 ' + d.error;
     } else {
       statusEl.style.color = '#00e68a';
-      statusEl.textContent = '\u2713 ' + d.imported + ' imported' + (d.skipped ? ', ' + d.skipped + ' skipped' : '');
+      statusEl.textContent = '\u2713 ' + d.imported + ' imported' + (d.skipped ? ', ' + d.skipped + ' skipped' : '')
+        + ((d.not_in_file || []).length ? '. Older file, without: ' + d.not_in_file.join(', ') : '');
       await initOrgCredsList();
     }
   } catch(e) {
     statusEl.style.color = '#ff4757'; statusEl.textContent = '\u2717 ' + e.message;
   }
-  setTimeout(() => { statusEl.textContent = ''; }, 6000);
+  setTimeout(() => { statusEl.textContent = ''; }, 15000);
 }
 
 function orgCredsNew() {
@@ -15093,6 +15058,10 @@ function orgCredsNew() {
     if (inp) { inp.value = ''; inp.focus(); }
   }
 }
+
+// The card's inputs: same list as ORG_CARD_FIELDS on the server.
+const ORG_FIELDS = ['sa_org_id', 'sa_api_key', 'sa_api_secret', 'pxgrid_cloud_email', 'pxgrid_cloud_password',
+                    'pxgrid_cloud_account', 'scc_org_uuid', 'meraki_org_id'];
 
 async function loadOrgCreds(orgNum) {
   if (!orgNum) return;
@@ -15107,17 +15076,24 @@ async function loadOrgCreds(orgNum) {
   formEl.style.display = 'block';
   formEl.innerHTML = '<div style="color:#667788;font-size:12px;">Loading...</div>';
 
-  let d = {org_number: orgNum, duo_ikey:'', duo_skey:'', duo_host:'', duo_saml_app_ikey:'', scc_api_key:'', scc_api_secret:'', sa_org_id:'', sa_api_key:'', sa_api_secret:'', scc_email:'', scc_password:'', authproxy_cfg:'', sa_scim_token:'', authproxy_enroll_blob:'', pxgrid_cloud_email:'', pxgrid_cloud_password:'', pxgrid_cloud_account:''};
+  let d;
   try {
     const r = await fetch('/api/org-credentials/' + encodeURIComponent(orgNum));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
     d = await r.json();
-  } catch(e) {}
+  } catch(e) {
+    formEl.innerHTML = '<div style="color:#ff4757;font-size:12px;">Could not load org ' + escHtml(orgNum) + ': ' + escHtml(e.message) + '</div>';
+    return;
+  }
 
-  const inp = (id, val, ph, pw) =>
+  const inp = (id, ph, pw) =>
     '<input id="oc-' + id + '" type="' + (pw ? 'password' : 'text') + '" placeholder="' + escHtml(ph) + '"'
     + ' style="width:100%;background:#0a1628;border:1px solid #1a2d4a;color:#e0e6ed;border-radius:4px;padding:4px 7px;font-size:11px;font-family:monospace;box-sizing:border-box;">';
   const lbl = t => '<div style="font-size:10px;color:#667788;margin-bottom:2px;text-transform:uppercase;">' + t + '</div>';
-  const col = (label, id, val, ph, pw) => '<div>' + lbl(label) + inp(id, val, ph, pw) + '</div>';
+  const col = (label, id, ph, pw) => '<div>' + lbl(label) + inp(id, ph, pw) + '</div>';
+
+  const head = (t, use) => '<div style="grid-column:1/-1;padding:4px 0;margin-top:4px;"><span style="font-size:11px;color:#02c8ff;font-weight:600;">' + t
+    + '</span><span style="font-size:10px;color:#445566;margin-left:8px;">' + use + '</span></div>';
 
   formEl.innerHTML =
     '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">'
@@ -15125,53 +15101,19 @@ async function loadOrgCreds(orgNum) {
     + '<button id="oc-close-btn" style="background:transparent;border:1px solid #334455;color:#667788;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px;">&#x2715; Close</button>'
     + '</div>'
     + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px;">'
-    + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;">Duo Admin API</div>'
-    + col('Integration Key (ikey)', 'duo_ikey', d.duo_ikey, 'DIRIBLQ...', false)
-    + col('Secret Key (skey)', 'duo_skey', d.duo_skey, 'Secret...', true)
-    + col('API Hostname', 'duo_host', d.duo_host, 'api-xxxxx.duosecurity.com', false)
-     + '<div style="grid-column:1/-1;">'
-     + lbl('SSO Enrollment Blob (authproxy_enroll_blob)')
-     + blobAgeWarning(d.authproxy_blob_saved_at)
-     + inp('authproxy_enroll_blob', d.authproxy_enroll_blob || '', 'base64 blob from Duo SSO Settings → External Auth Sources → AD → Auth Proxy → Step 2 → Generate Command', false)
-     + '<div style="font-size:10px;color:#445566;margin-top:2px;">In Duo Admin portal: Applications \u2192 SSO Settings \u2192 External Authentication Sources \u2192 Active Directory \u2192 Auth Proxy \u2192 Step 2 \u2192 click \u201cGenerate Command\u201d. Copy the base64 argument (after the .exe path). <b>One-time code \u2014 must be regenerated for each new dCloud session.</b></div>'
-     + '</div>'
-    + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;margin-top:4px;">Secure Access (SA)</div>'
-    + '<div style="grid-column:1/-1;">'
-    + lbl('SA SCIM Provisioning Token')
-    + inp('sa_scim_token', d.sa_scim_token || '', 'Paste token from SA portal \u2192 Directories \u2192 Integrate \u2192 Duo \u2192 Generate Token', true)
-    + '<div style="font-size:10px;color:#445566;margin-top:2px;">One-time token from Cisco Secure Access. Navigate: Connect \u2192 Users, Groups & Endpoint Devices \u2192 Directories \u2192 Integrate \u2192 IdP \u2192 Duo \u2192 Generate Token. Shown only once \u2014 copy immediately. SCIM URL is always <code style="color:#02c8ff;">https://api.sse.cisco.com/identity/v2/scim</code></div>'
+    + head('Secure Access', 'SCC reset check (step 20), DUO-SCC and the ISE card')
+    + col('Org ID', 'sa_org_id', '8381539', false)
+    + col('API Key', 'sa_api_key', '6671146f...', false)
+    + col('API Secret', 'sa_api_secret', 'Secret...', true)
+    + head('pxGrid Cloud', 'ISE card, step 1. The account name is the one on the account selection screen after login')
+    + col('Email', 'pxgrid_cloud_email', 'user@example.com', false)
+    + col('Password', 'pxgrid_cloud_password', 'Password', true)
+    + col('Account Name', 'pxgrid_cloud_account', 'PseudoCo-540', false)
+    + head('Org IDs', 'SCC org ID links a POD to this org; Meraki org ID is for Cloud Fabric and Fault Lab')
+    + col('SCC Org ID', 'scc_org_uuid', 'xxxxxxxx-xxxx-...', false)
+    + col('Meraki Org ID', 'meraki_org_id', '1234567', false)
     + '</div>'
-    + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;margin-top:4px;">Security Cloud Control (SCC)</div>'
-    + col('SCC API Key', 'scc_api_key', d.scc_api_key, 'e8b04af7-...', false)
-    + col('SCC API Secret', 'scc_api_secret', d.scc_api_secret, 'Secret or eyJ...', true)
-    + '<div style="grid-column:1/-1;font-size:10px;color:#445566;margin-top:-4px;margin-bottom:4px;">Used by the SCC reset check step (step 20). Set once per org \u2014 permanent.</div>'
-    + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;margin-top:4px;">Secure Access (SA) API</div>'
-    + col('SA Org ID', 'sa_org_id', d.sa_org_id, '8381539', false)
-    + col('SA API Key', 'sa_api_key', d.sa_api_key, '6671146f...', false)
-    + col('SA API Secret', 'sa_api_secret', d.sa_api_secret, 'Secret...', true)
-    + '<div style="grid-column:1/-1;font-size:10px;color:#445566;margin-top:-4px;margin-bottom:4px;">Used by step 20 (SCC reset) for SSE/Umbrella API (api.sse.cisco.com). Different from SCC CDO credentials above.</div>'
-    + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;margin-top:4px;">SCC Admin Credentials</div>'
-    + '<div style="grid-column:1/-1;">'
-    + lbl('SCC Admin Email')
-    + inp('scc_email', d.scc_email || '', 'admin@example.com', false)
-    + '<div style="font-size:10px;color:#445566;margin-top:2px;">Cisco account email used to log into security.cisco.com. Varies per facilitator.</div>'
-    + '</div>'
-    + '<div style="grid-column:1/-1;">'
-    + lbl('SCC Admin Password')
-    + inp('scc_password', d.scc_password || '', 'SCC password', true)
-    + '</div>'
-     + '<div style="grid-column:1/-1;">'
-     + lbl('Auth Proxy Config (authproxy.cfg content)')
-     + '<textarea id="oc-authproxy_cfg" rows="10" placeholder="[cloud]&#10;ikey=...&#10;skey=...&#10;api_host=api-xxx.duosecurity.com&#10;&#10;[ad_client]&#10;host=198.18.5.102&#10;..." style="width:100%;background:#0a1628;border:1px solid #1a2d4a;color:#e0e6ed;border-radius:4px;padding:4px 7px;font-size:11px;font-family:monospace;box-sizing:border-box;resize:vertical;"></textarea>'
-     + '<div style="font-size:10px;color:#445566;margin-top:2px;">Paste the complete authproxy.cfg downloaded from Duo Admin portal. Include [cloud], [ad_client], and [sso] sections. Stored per-org and pushed verbatim to AD1 at pipeline time.</div>'
-     + '</div>'
-     + '<div style="grid-column:1/-1;font-size:11px;color:#02c8ff;font-weight:600;padding:4px 0;margin-top:4px;">pxGrid Cloud Portal (ISE Integration)</div>'
-     + '<div style="grid-column:1/-1;font-size:10px;color:#445566;margin-bottom:6px;">Credentials for the Catalyst Cloud Portal used during ISE pxGrid Cloud registration (Step 1 of ISE tab). The account name is in the format <code style="color:#02c8ff;">SEC-NET-CL25-02</code> — shown on the account selection screen after login.</div>'
-     + col('Catalyst Cloud Email', 'pxgrid_cloud_email', d.pxgrid_cloud_email, 'user@example.com', false)
-     + col('Catalyst Cloud Password', 'pxgrid_cloud_password', d.pxgrid_cloud_password, 'Password', true)
-     + col('Account Name', 'pxgrid_cloud_account', d.pxgrid_cloud_account, 'SEC-NET-CL25-02', false)
-    + '</div>'
-    + '</div>'
+    + '<div style="font-size:10px;color:#445566;">A field left blank keeps its saved value. Duo needs nothing here: DUO-SCC uses the Automator Keys below.</div>'
      + '<div id="oc-save-banner" style="display:none;margin-top:8px;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:600;"></div>'
     + '<div style="display:flex;gap:8px;align-items:center;margin-top:8px;">'
     + '<button id="oc-save-btn" type="button" onclick="saveOrgCreds(window._currentEditOrg)" style="padding:7px 20px;background:#0d4f6e;border:2px solid #02c8ff;color:#02c8ff;border-radius:5px;cursor:pointer;font-size:13px;font-weight:600;min-width:140px;">&#128190; Save Org ' + escHtml(orgNum) + '</button>'
@@ -15184,24 +15126,7 @@ async function loadOrgCreds(orgNum) {
 
     // Browsers block HTML value= attribute on type="password" inputs (security feature).
     // Programmatically setting .value bypasses this — values are visible in the field.
-    const _setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val || ''; };
-    _setVal('oc-duo_ikey',               d.duo_ikey);
-    _setVal('oc-duo_skey',               d.duo_skey);
-    _setVal('oc-duo_host',               d.duo_host);
-    // no oc-duo_saml_app_ikey input exists — see the note in saveOrgCreds
-    _setVal('oc-sa_scim_token',          d.sa_scim_token);
-    _setVal('oc-authproxy_enroll_blob',  d.authproxy_enroll_blob);
-    _setVal('oc-scc_api_key',            d.scc_api_key);
-    _setVal('oc-scc_api_secret',         d.scc_api_secret);
-    _setVal('oc-sa_org_id',              d.sa_org_id);
-    _setVal('oc-sa_api_key',             d.sa_api_key);
-    _setVal('oc-sa_api_secret',          d.sa_api_secret);
-    _setVal('oc-scc_email',              d.scc_email);
-    _setVal('oc-scc_password',           d.scc_password);
-    _setVal('oc-authproxy_cfg',          d.authproxy_cfg);
-    _setVal('oc-pxgrid_cloud_email',     d.pxgrid_cloud_email);
-    _setVal('oc-pxgrid_cloud_password',  d.pxgrid_cloud_password);
-    _setVal('oc-pxgrid_cloud_account',   d.pxgrid_cloud_account);
+    ORG_FIELDS.forEach(k => { document.getElementById('oc-' + k).value = d[k] || ''; });
   }, 0);
 }
 
@@ -15210,29 +15135,8 @@ async function saveOrgCreds(orgNum) {
   const banner = document.getElementById('oc-save-banner');
   if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; btn.textContent = 'Saving\u2026'; }
   if (banner) banner.style.display = 'none';
-  const _g = id => { const el = document.getElementById(id); return el ? el.value : ''; };
-  const payload = {
-    duo_ikey:               _g('oc-duo_ikey').trim(),
-    duo_skey:               _g('oc-duo_skey').trim(),
-    duo_host:               _g('oc-duo_host').trim(),
-    // duo_saml_app_ikey is deliberately absent: the form has no input for it,
-    // so _g() always returned '' and the field only survived because the save
-    // endpoint drops empty values. duo_automation.py owns this column — it is
-    // written when the SAML application is created, never typed by hand.
-    sa_scim_token:          _g('oc-sa_scim_token').trim(),
-    authproxy_enroll_blob:  _g('oc-authproxy_enroll_blob').trim(),
-    scc_api_key:            _g('oc-scc_api_key').trim(),
-    scc_api_secret:         _g('oc-scc_api_secret').trim(),
-    sa_org_id:              _g('oc-sa_org_id').trim(),
-    sa_api_key:             _g('oc-sa_api_key').trim(),
-    sa_api_secret:          _g('oc-sa_api_secret').trim(),
-    scc_email:              _g('oc-scc_email').trim(),
-    scc_password:           _g('oc-scc_password').trim(),
-    authproxy_cfg:          _g('oc-authproxy_cfg'),
-    pxgrid_cloud_email:     _g('oc-pxgrid_cloud_email').trim(),
-    pxgrid_cloud_password:  _g('oc-pxgrid_cloud_password').trim(),
-    pxgrid_cloud_account:   _g('oc-pxgrid_cloud_account').trim(),
-  };
+  const payload = {};
+  ORG_FIELDS.forEach(k => { payload[k] = document.getElementById('oc-' + k).value.trim(); });
   const _showBanner = (ok, msg) => {
     if (!banner) return;
     banner.style.display = 'block';
@@ -15262,7 +15166,8 @@ async function saveOrgCreds(orgNum) {
       _showBanner(true, '\u2713 Org ' + orgNum + ' saved to database at ' + now);
       initOrgCredsList();
     } else {
-      _showBanner(false, '\u2717 Save failed (HTTP ' + r.status + ')');
+      const err = await r.json().catch(() => ({}));
+      _showBanner(false, '\u2717 Save failed: ' + (err.error || 'HTTP ' + r.status));
       _reset();
     }
   } catch(e) {
