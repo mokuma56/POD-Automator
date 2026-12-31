@@ -125,6 +125,7 @@ def test_panel_matches_automator_keys():
     pill = "border-radius:10px"
     js = h[h.index("async function initOrgCredsList"):h.index("function toggleOrgCreds")]
     assert "'PseudoCo-' + num" in js and "&#10003; " in js and "'ready: ' + n + ' orgs'" in js
+    assert "orgs: ' + (okOrgs.join(', ')" in js  # org numbers in the badge, as Automator Keys
     css = h[h.index("  .org-card {"):h.index("  .org-card:hover")]
     assert pill in css and "#00e68a" in css and "#0d5a3a" in css
     for i in ("org-creds-hint", "org-creds-status"):

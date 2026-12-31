@@ -14939,8 +14939,10 @@ async function initOrgCredsList() {
     status.innerHTML = '<span style="color:#ff4757;">Could not load the orgs: ' + escHtml(e.message) + '</span>';
     return;
   }
-  const n = orgs.length, ready = orgs.filter(o => !o.missing.length).length, all = n > 0 && ready === n;
-  badge.textContent = !n ? 'no orgs: import the Org file' : all ? 'ready: ' + n + ' orgs' : ready + ' of ' + n + ' orgs ready';
+  const okOrgs = orgs.filter(o => !o.missing.length).map(o => o.org_number);
+  const n = orgs.length, ready = okOrgs.length, all = n > 0 && ready === n;
+  badge.textContent = !n ? 'no orgs: import the Org file' : (all ? 'ready: ' + n + ' orgs' : ready + ' of ' + n + ' orgs ready')
+    + ' \\u00b7 orgs: ' + (okOrgs.join(', ') || 'none');
   badge.style.color = all ? '#00e68a' : n ? '#ffa502' : '#ff4757';
   badge.style.borderColor = all ? '#0d5a3a' : n ? '#7a5200' : '#5a1a1a';
   status.innerHTML = !n ? '<span style="color:#ff4757;">No orgs yet.</span> Import the Org file, or add one with + New Org.'
