@@ -1,5 +1,5 @@
 """Proctor Board pass-through: the dashboard's 🎫 Tickets view shows the shared board that lives on the
-One Lab proctor console (seats.onecisco-lab.com, one_lab_proctor/seat_site/board.py).
+One Lab proctor console (seats.usc-engineering.com, one_lab_proctor/seat_site/board.py).
 
 There is no board here: no database and no page of its own. The console holds the tickets so every proctor
 sees the same board from anywhere; this proxies its page and API under /board and /api/board, signed with
@@ -8,7 +8,7 @@ its sign-in cookie is SameSite=Strict).
 
 .env (gitignored), read on every request so it can be set without a restart:
   PROCTOR_BOARD_KEY  this proctor's One Lab proctor-console key (actions here are done as that proctor)
-  PROCTOR_BOARD_URL  default https://seats.onecisco-lab.com:5000/proctor
+  PROCTOR_BOARD_URL  default https://seats.usc-engineering.com:5000/proctor
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from flask import Blueprint, Response, jsonify, request
 import lab_secrets
 
 board_bp = Blueprint("proctor_board", __name__)
-DEFAULT_URL = "https://seats.onecisco-lab.com:5000/proctor"
+DEFAULT_URL = "https://seats.usc-engineering.com:5000/proctor"
 
 
 def _remote(path: str, body: dict | None = None, timeout: int = 10) -> tuple[int, bytes, str]:

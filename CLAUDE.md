@@ -40,7 +40,7 @@ Never write a credential into this file, a commit message, or a log line.
 - `dashboard.py` — Flask app, 106 routes, plus a ~5,000-line embedded HTML/CSS/JS
   template string (`DASHBOARD_HTML`, from line ~6872). All UI lives there.
 - `proctor_board.py` — 🎫 Tickets view: proxies the shared Proctor Board on the One Lab proctor console
-  (`/board`, `/api/board*` → seats.onecisco-lab.com `/proctor/board`). No local data; needs this
+  (`/board`, `/api/board*` → seats.usc-engineering.com `/proctor/board`). No local data; needs this
   proctor's console key as `PROCTOR_BOARD_KEY` in `.env`. Start Patch clears it (owner key only).
 - `onboard.py` — 21-step pipeline driver; `SOFT_FAIL_STEPS` marks non-blocking steps
 - `onboard_router.py` — SD-WAN router phases (steps 2–13) + switch/router upgrade logic

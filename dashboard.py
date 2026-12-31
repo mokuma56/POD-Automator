@@ -9906,12 +9906,12 @@ def _upsert_pod(conn, rec, note):
     _delete_all_pod_data(conn, pod_id)
 
 
-# ---- One Lab proctor console (seats.onecisco-lab.com) ----
+# ---- One Lab proctor console (seats.usc-engineering.com) ----
 # Sends ONLY POD number, site, dCloud session ID and PseudoCo org of the PODs the user ticks -- never credentials.
 # Each send carries one event ID (the dCloud Event Id from the EventsDetails CSV, or blank for a single POD, which the
 # seat site answers with a random OCEL-... ID that is stored back on the POD). The seat site lists them under
 # "PODs for events"; a proctor then creates or adds to that event (or ignores them). Token: ~/.one_lab_proctor/import.token, written by one_lab_proctor/node2/arm.sh import-token.
-ONESEAT_URL = os.environ.get("ONESEAT_URL", "https://seats.onecisco-lab.com:5000").rstrip("/")
+ONESEAT_URL = os.environ.get("ONESEAT_URL", "https://seats.usc-engineering.com:5000").rstrip("/")
 ONESEAT_TOKEN_FILE = Path(os.environ.get("ONESEAT_IMPORT_TOKEN_FILE",
                                          str(Path.home() / ".one_lab_proctor" / "import.token")))
 
