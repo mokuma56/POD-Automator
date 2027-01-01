@@ -273,7 +273,59 @@ SOFT_FAIL_STEPS = {
     "meraki_cleanup",
 }
 
+# ── Switch repair (switch_repair.py on the host does the work) ───────────────
+# Failed switch checks are collected and handed over in one request, after
+# route_verification: a reset reloads the switch, which drops site 105 routes,
+# and route_verification answers missing routes by reloading the HQ router.
+_switch_failures = {}
+try:
+    _was_ready = hostdb.call("switch_repair_run_begin", db_path=DB_PATH, pod_id=pod_id)["was_ready"]
+except hostdb.HostDBError as _e:
+    print(f"  Warning: switch repair state unavailable: {_e}")
+    _was_ready = True        # unknown = treat as in use: offer a repair, never start one
+
+
+def _note_switch_result(step_name, result):
+    import switch_rules
+    role = switch_rules.STEP_TO_ROLE.get(step_name)
+    if not role:
+        return
+    verdict = switch_rules.classify(str(result))
+    if verdict["kind"] in switch_rules.REPAIRABLE:
+        _switch_failures[role] = verdict
+    elif verdict["kind"] == "version":
+        live_log(f"[switch-repair/{role}] not reset: only the software version is wrong "
+                 f"({verdict['reason']}) and a reset cannot change it")
+
+
+def _request_switch_repairs():
+    import switch_rules
+    import threading
+
+    def _record():
+        try:
+            import switch_console
+            live_log("[switch-repair] serials on record: " + (", ".join(switch_console.record()) or "none"))
+        except Exception as e:   # background thread, best effort: only log it
+            live_log(f"[switch-repair] could not record switch serials: {e}")
+    threading.Thread(target=_record, daemon=True).start()
+    if not _switch_failures or pod_id in switch_rules.PROTECTED_PODS:
+        return
+    names = ", ".join(switch_rules.ROLES[r]["name"] for r in _switch_failures)
+    try:
+        hostdb.call("switch_repair_request", db_path=DB_PATH, pod_id=pod_id,
+                    failures=_switch_failures, was_ready=_was_ready)
+        live_log(f"[switch-repair] {names}: " + (
+            "failed on a POD that was already READY; not reset. Use Repair now on the Switches tab."
+            if _was_ready else "repair requested; the pipeline continues"))
+    except hostdb.HostDBError as e:
+        live_log(f"[switch-repair] could not request a repair of {names}: {e}")
+
+
 for step_name, func in steps:
+    if step_name == "cdfmc_check":       # first step after route_verification
+        _request_switch_repairs()
+
     # Skip SD-WAN router steps if SD-WAN is already online
     if _sdwan_online and step_name in SDWAN_STEPS:
         print(f"  ↷ {step_name} skipped (SD-WAN already online)")
@@ -298,6 +350,7 @@ for step_name, func in steps:
         else:
             ok, result = ret, ""
         if not ok:
+            _note_switch_result(step_name, result)
             log_line = f"✗ {step_name} FAILED: {str(result)[:200]}"
             print(log_line)
             live_log(log_line)
@@ -348,6 +401,7 @@ for step_name, func in steps:
                     live_log(f"  ✗ COULD NOT STORE scc_org={_scc}: {_pe} "
                              f"— SCC reset, Duo and ISE will all fail until this is set")
     except Exception as e:
+        _note_switch_result(step_name, f"CHECK ERROR: {e}")
         log_line = f"✗ {step_name} FAILED: {str(e)[:200]}"
         print(log_line)
         live_log(log_line)
@@ -361,14 +415,17 @@ for step_name, func in steps:
         _kb_auto_draft(step_name, str(e), pod_id)
         sys.exit(1)
 
-# Mark SD-WAN online and POD fully ready in dashboard
+# SD-WAN is online; the POD is READY unless a switch repair is open or failed.
+# The host decides that in one transaction, because the repair may close at the
+# same moment this runs (db_ops._repair_settle).
 try:
-    hostdb.call("pod_update", db_path=DB_PATH, pod_id=pod_id,
-                fields={"sdwan_online": "yes", "status": "ready", "notes": "POD READY"})
-    print("  Dashboard: sdwan_online=yes, status=ready, notes=POD READY")
+    _verdict = hostdb.call("switch_repair_pipeline_done", db_path=DB_PATH, pod_id=pod_id)
+    print(f"  Dashboard: sdwan_online=yes, POD {_verdict}")
+    if _verdict != "ready":
+        live_log(f"[switch-repair] pipeline finished; POD not READY yet (switch repair: {_verdict})")
 except hostdb.HostDBError as e:
     print(f"  Warning: could not update dashboard DB: {e}")
 
 print(f"\n{'='*40}")
 print(f"Pipeline complete for {pod_id}")
-print("Router in SD-WAN mode, switches verified, connectivity tested.")
+print("Router in SD-WAN mode, connectivity tested.")

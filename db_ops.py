@@ -506,3 +506,220 @@ def cloudfabric_org_creds(conn, pod_id: str) -> dict | None:
     cur = conn.execute("SELECT * FROM org_credentials WHERE org_number=?", (row[0],))
     hit = cur.fetchone()
     return dict(zip([d[0] for d in cur.description], hit)) if hit else None
+
+
+# ── Switch repair (onboard.py, switch_console.py, switch_repair.py) ───────────
+# switch_repairs        current repair per POD + switch; wiped with the session
+# switch_repair_gate    "this run's pipeline has finished"; wiped with the session
+# switch_repair_history append-only; outlives the POD, like failure_events
+# switch_serials        dCloud device ID -> serial. Global, NOT per session: the
+#                       console gateway has put one POD's session on another
+#                       POD's switch, and this is what catches it.
+#
+# states: requested -> active -> ok | failed | cancelled
+#         offered = failed check on a POD that was already READY; button only
+
+SWITCH_REPAIR_FIELDS = ("pod_id", "role", "state", "stage", "stage_at", "reason", "kind", "detail",
+                        "serial", "manual", "attempts", "requested_at", "finished_at")
+_REPAIR_OPEN = ("requested", "active")
+_REPAIR_NAMES = {"leaf1": "Leaf 1", "leaf2": "Leaf 2", "border_spine": "Border Spine"}
+
+
+def _switch_repair_tables(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS switch_repairs (
+            pod_id TEXT NOT NULL, role TEXT NOT NULL,
+            state TEXT NOT NULL, stage TEXT DEFAULT '', stage_at TEXT,
+            reason TEXT DEFAULT '', kind TEXT DEFAULT '', detail TEXT DEFAULT '',
+            serial TEXT DEFAULT '', manual INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
+            requested_at TEXT, finished_at TEXT,
+            PRIMARY KEY (pod_id, role))
+    """)
+    conn.execute("CREATE TABLE IF NOT EXISTS switch_repair_gate ("
+                 "pod_id TEXT PRIMARY KEY, pipeline_done INTEGER DEFAULT 0, updated_at TEXT)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS switch_repair_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pod_id TEXT, role TEXT, serial TEXT,
+            reason TEXT, result TEXT, detail TEXT, requested_at TEXT, finished_at TEXT)
+    """)
+    conn.execute("CREATE TABLE IF NOT EXISTS switch_serials (device_id TEXT PRIMARY KEY, "
+                 "serial TEXT NOT NULL, pod_id TEXT, role TEXT, source TEXT, updated_at TEXT)")
+
+
+def _repair_rows(conn, pod_id=None) -> list:
+    sql = f"SELECT {', '.join(SWITCH_REPAIR_FIELDS)} FROM switch_repairs"
+    args = ()
+    if pod_id:
+        sql, args = sql + " WHERE pod_id=?", (pod_id,)
+    return [dict(zip(SWITCH_REPAIR_FIELDS, r))
+            for r in conn.execute(sql + " ORDER BY requested_at, pod_id, role", args)]
+
+
+def _repair_settle(conn, pod_id: str) -> str:
+    """Decide the POD's READY state from the DB alone, in one transaction.
+
+    Called by BOTH sides -- the pipeline when it ends and the repair when it
+    closes -- so whichever comes second marks the POD ready. Leaving it to one
+    side would let each wait for the other. Returns ready | repairing | failed | running.
+    """
+    done = {r[0] for r in conn.execute(
+        "SELECT step_name FROM pipeline_steps WHERE pod_id=? AND status='completed'", (pod_id,))}
+    for r in _repair_rows(conn, pod_id):        # a later re-check passed: nothing left to repair
+        if r["state"] in ("failed", "offered", "cancelled") and f"verify_{r['role']}" in done:
+            conn.execute("DELETE FROM switch_repairs WHERE pod_id=? AND role=?", (pod_id, r["role"]))
+    rows = _repair_rows(conn, pod_id)
+    pod = conn.execute("SELECT status FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
+    gate = conn.execute("SELECT pipeline_done FROM switch_repair_gate WHERE pod_id=?", (pod_id,)).fetchone()
+
+    def _names(states):
+        return ", ".join(_REPAIR_NAMES.get(r["role"], r["role"]) for r in rows if r["state"] in states)
+
+    if any(r["state"] in _REPAIR_OPEN for r in rows):
+        verdict, fields = "repairing", {"notes": f"Repairing {_names(_REPAIR_OPEN)}"}
+    elif any(r["state"] in ("failed", "cancelled") for r in rows):
+        verdict, fields = "failed", {"notes": f"Switch needs attention: {_names(('failed', 'cancelled'))}"}
+    elif (gate and gate[0]) or (pod and (pod[0] or "") == "ready"):
+        verdict, fields = "ready", {"status": "ready", "notes": "POD READY"}
+    else:                       # pipeline still going, or it died: only clear our own note
+        conn.execute("UPDATE pods SET notes='Switches OK' WHERE pod_id=? AND "
+                     "(notes LIKE 'Repairing %' OR notes LIKE 'Switch needs attention%')", (pod_id,))
+        return "running"
+    pod_update(conn, pod_id, fields)
+    return verdict
+
+
+@op
+def switch_repair_run_begin(conn, pod_id: str) -> dict:
+    """A pipeline run starts: forget last run's finished repairs, reopen the gate.
+    was_ready is read here, before this run changes anything: a POD that is
+    already READY may be in a student's hands, so it is never reset unasked."""
+    _switch_repair_tables(conn)
+    pod = conn.execute("SELECT status FROM pods WHERE pod_id=?", (pod_id,)).fetchone()
+    conn.execute("DELETE FROM switch_repairs WHERE pod_id=? AND state NOT IN ('requested','active')", (pod_id,))
+    conn.execute("INSERT OR REPLACE INTO switch_repair_gate VALUES (?, 0, ?)", (pod_id, _utcnow()))
+    return {"was_ready": bool(pod) and (pod[0] or "") == "ready"}
+
+
+@op
+def switch_repair_request(conn, pod_id: str, failures: dict, was_ready: bool = False,
+                          manual: bool = False) -> list:
+    """Ask for a repair. failures = {role: {"kind", "reason"}}. An open repair of
+    the same switch is left alone. Returns the roles that were filed."""
+    from switch_rules import PROTECTED_PODS
+    if pod_id in PROTECTED_PODS:
+        raise ValueError(f"{pod_id} is protected: its switches are never repaired automatically")
+    _switch_repair_tables(conn)
+    if not conn.execute("SELECT 1 FROM pods WHERE pod_id=?", (pod_id,)).fetchone():
+        raise ValueError(f"{pod_id} does not exist")
+    state = "offered" if was_ready and not manual else "requested"
+    open_ = {r["role"] for r in _repair_rows(conn, pod_id) if r["state"] in _REPAIR_OPEN}
+    filed = []
+    for role, f in failures.items():
+        if role not in _REPAIR_NAMES:
+            raise ValueError(f"unknown switch {role!r}")
+        if role in open_:
+            continue
+        now = _utcnow()
+        conn.execute("""
+            INSERT OR REPLACE INTO switch_repairs
+                (pod_id, role, state, stage, stage_at, reason, kind, manual, attempts, requested_at)
+            VALUES (?,?,?,?,?,?,?,?,0,?)
+        """, (pod_id, role, state, "Waiting to start" if state == "requested" else "Not started",
+              now, f.get("reason", "")[:400], f.get("kind", ""), int(manual), now))
+        filed.append(role)
+    if filed and state == "requested":
+        _repair_settle(conn, pod_id)
+    return filed
+
+
+@op
+def switch_repair_pipeline_done(conn, pod_id: str) -> str:
+    """onboard.py reached the end. Marks the POD READY unless a repair is open or failed."""
+    _switch_repair_tables(conn)
+    conn.execute("INSERT OR REPLACE INTO switch_repair_gate VALUES (?, 1, ?)", (pod_id, _utcnow()))
+    pod_update(conn, pod_id, {"sdwan_online": "yes"})
+    return _repair_settle(conn, pod_id)
+
+
+@op
+def switch_repair_settle(conn, pod_id: str) -> str:
+    _switch_repair_tables(conn)
+    return _repair_settle(conn, pod_id)
+
+
+@op
+def switch_repair_list(conn, pod_id: str | None = None) -> list:
+    _switch_repair_tables(conn)
+    return _repair_rows(conn, pod_id)
+
+
+@op
+def switch_repair_stage(conn, pod_id: str, role: str, stage: str, serial: str = "",
+                        attempt: bool = False) -> int:
+    """Move an open repair to *stage*. 0 = it is no longer open (POD deleted,
+    pipeline reset, cancelled) and the caller must stop. The running time of a
+    stage is kept when only its text changes, e.g. the place in the queue."""
+    _switch_repair_tables(conn)
+    row = conn.execute("SELECT stage FROM switch_repairs WHERE pod_id=? AND role=? AND "
+                       "state IN ('requested','active')", (pod_id, role)).fetchone()
+    if not row:
+        return 0
+    same = (row[0] or "").split(" (")[0] == stage.split(" (")[0]
+    conn.execute(f"""
+        UPDATE switch_repairs SET state='active', stage=?, attempts=attempts+?,
+            serial=CASE WHEN ?='' THEN serial ELSE ? END {'' if same else ', stage_at=?'}
+        WHERE pod_id=? AND role=?
+    """, [stage, int(attempt), serial, serial] + ([] if same else [_utcnow()]) + [pod_id, role])
+    return 1
+
+
+@op
+def switch_repair_resume(conn, pod_id: str, role: str) -> int:
+    """Dashboard restarted mid-repair: back to requested, attempts kept."""
+    _switch_repair_tables(conn)
+    return conn.execute("UPDATE switch_repairs SET state='requested', stage='Waiting to start', stage_at=? "
+                        "WHERE pod_id=? AND role=? AND state='active'", (_utcnow(), pod_id, role)).rowcount
+
+
+@op
+def switch_repair_close(conn, pod_id: str, role: str, state: str, detail: str = "") -> int:
+    """Finish an open repair (ok | failed | cancelled) and add it to the history."""
+    if state not in ("ok", "failed", "cancelled"):
+        raise ValueError(f"bad final state {state!r}")
+    _switch_repair_tables(conn)
+    row = next((r for r in _repair_rows(conn, pod_id)
+                if r["role"] == role and r["state"] in _REPAIR_OPEN), None)
+    if not row:
+        return 0
+    now = _utcnow()
+    conn.execute("UPDATE switch_repairs SET state=?, stage=?, stage_at=?, detail=?, finished_at=? "
+                 "WHERE pod_id=? AND role=?",
+                 (state, {"ok": "Repaired", "failed": "Failed", "cancelled": "Cancelled"}[state],
+                  now, detail[:600], now, pod_id, role))
+    conn.execute("INSERT INTO switch_repair_history (pod_id, role, serial, reason, result, detail, "
+                 "requested_at, finished_at) VALUES (?,?,?,?,?,?,?,?)",
+                 (pod_id, role, row["serial"], row["reason"], state, detail[:600], row["requested_at"], now))
+    return 1
+
+
+@op
+def switch_repair_history(conn, limit: int = 50) -> list:
+    _switch_repair_tables(conn)
+    cols = ("pod_id", "role", "serial", "reason", "result", "detail", "requested_at", "finished_at")
+    return [dict(zip(cols, r)) for r in conn.execute(
+        f"SELECT {', '.join(cols)} FROM switch_repair_history ORDER BY id DESC LIMIT ?", (int(limit),))]
+
+
+@op
+def switch_serial_set(conn, device_id: str, serial: str, pod_id: str = "", role: str = "",
+                      source: str = "ssh") -> None:
+    _switch_repair_tables(conn)
+    conn.execute("INSERT OR REPLACE INTO switch_serials VALUES (?,?,?,?,?,?)",
+                 (str(device_id), serial, pod_id, role, source, _utcnow()))
+
+
+@op
+def switch_serial_map(conn) -> dict:
+    """{device_id: serial} for every switch ever identified."""
+    _switch_repair_tables(conn)
+    return {r[0]: r[1] for r in conn.execute("SELECT device_id, serial FROM switch_serials")}

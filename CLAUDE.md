@@ -78,6 +78,7 @@ Never write a credential into this file, a commit message, or a log line.
 - `cloud_fabric.py` — Cloud Fabric tab (Meraki-managed EVPN): public Meraki API for prep/underlay;
   Dashboard session (iDAC Meraki tile) for Organization → Fabric and ISE admin-UI API for the
   TrustSec↔Meraki sync — neither has a public API. Request shapes: `docs/cloud_fabric_api_capture.md`
+- `switch_repair.py` (host) + `switch_console.py` (container) + `switch_rules.py` — automatic switch repair, see below
 - `reset_switches.py` — raw `telnetlib` base-config push (Netmiko fails on blank C9300)
 - `generate_lab_cards.py` — reportlab PDF lab detail cards
 - `data/pod_state.db` — SQLite: `pods`, `pipeline_steps`, `pipeline_logs`, `upgrade_config`,
@@ -137,6 +138,29 @@ immediately; fix with `config-register 0x2102` → `write mem` → `reload`.
 TFTP via the jump host is the only reliable path to router bootflash. SCP fails —
 macOS OpenSSH ≥9.0 defaults to SFTP, which IOS XE's SCP server doesn't speak. File must
 be named `ciscosdwan.cfg` in `bootflash:` root.
+
+### Switch repair (`switch_rules.py`, `switch_console.py`, `switch_repair.py`)
+
+A failed switch check soft-fails; `onboard.py` files ONE request after `route_verification` and carries on. The host
+coordinator (thread in `dashboard.py`, one job per POD) re-checks, then resets: leaves first, Border Spine only if it still
+fails. Design and evidence: `docs/plans/PLAN_SWITCH_CONSOLE_REMEDIATION.md`.
+
+- **One console session at a time over ALL PODs** (`FifoLock`). The gateway has put one POD's session on another POD's
+  switch. Nothing is typed into config until the serial matches `switch_serials` (by dCloud device ID), or, with no record,
+  the switch sees this POD's own switches by MAC. Hostnames are the same in every POD and prove nothing.
+- **Never type a lowercase `x` on the dCloud console.** The gateway closes the session at the second line that has one
+  (any word). Use `EXEC`, wildcards, `end`. Looks like a random drop; it is not.
+- First boot on 17.12 insists on an enable secret: `leave_setup` types `SETUP_SECRET`, then `0` (leave without saving).
+  Never send a bare Enter at "Enter your selection [2]:", it saves.
+- The console erase runs only when `ssh_blocked` proves it is needed. A port that just came up is not a blocked login.
+- Never repaired automatically: POD-45 (`PROTECTED_PODS`, enforced in the DB op and the coordinator), PODs already READY
+  when the run started (`offered`, button only), version-only failures, every switch unreachable (= outage).
+- READY is decided only in `db_ops._repair_settle`, called by both the pipeline end and the repair end. Do not write
+  `status='ready'` in onboard.py again.
+- Never kill a `switch-reset-*` container: it may have erased the startup-config already. Delete POD and Full Reset refuse.
+- The full config compare is report-only: `switch_rules.ENFORCE_FULL_COMPARE`. Turn it on after a clean multi-POD event.
+  Base config changed? Re-capture `switch_clean_configs/<role>.txt` from a freshly reset switch.
+- `run_switch_checks` parts map to `SWITCH_CHECKS` labels by position: add new checks at the end of both.
 
 ### Switch base-config reset (`reset_switches.py`)
 - Management mask must be `/18` (255.255.192.0), not `/24` — `/24` isolates switches

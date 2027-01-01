@@ -819,6 +819,9 @@ def api_pods():
     conn = _db()
     pods = conn.execute("SELECT * FROM pods ORDER BY pod_id").fetchall()
     _pf_all = _preflight_load_all()      # one query, not one per POD
+    _repairs = {}
+    for _r in _switch_repairs():
+        _repairs.setdefault(_r["pod_id"], []).append(_r)
     result = []
     for p in pods:
         p = dict(p)
@@ -826,6 +829,7 @@ def api_pods():
         # fetched per POD so the 5s table refresh does not turn into one request
         # per POD, and never computed here -- a GET must not run a probe.
         p["preflight"] = _pf_all.get(p["pod_id"])
+        p["switch_repairs"] = _repairs.get(p["pod_id"], [])
         try:
             steps = conn.execute(
                 "SELECT step_name, status, result FROM pipeline_steps WHERE pod_id = ?",
@@ -1297,6 +1301,7 @@ def api_logs(pod_id):
     conn.close()
     return jsonify([dict(l) for l in logs])
 
+LEFTOVER_LABEL = "Leftover config (expect none)"
 SWITCH_CHECKS = {
     "border_spine": {"name": "Border Spine", "ip": "198.18.128.24", "checks": [
         "OSPF neighbors (expect 2)",
@@ -1304,18 +1309,21 @@ SWITCH_CHECKS = {
         "Version (expect 17.12.1 or newer)",
         "VLAN (expect default + VLAN 5)",
         "AAA (base config only)",
+        LEFTOVER_LABEL,
     ]},
     "leaf1": {"name": "Leaf 1", "ip": "198.18.128.22", "checks": [
         "VRF (expect Mgmt-vrf only)",
         "Version (expect 17.12.1 or newer)",
         "VLAN (expect default only)",
         "AAA (base config only)",
+        LEFTOVER_LABEL,
     ]},
     "leaf2": {"name": "Leaf 2", "ip": "198.18.128.23", "checks": [
         "VRF (expect Mgmt-vrf only)",
         "Version (expect 17.12.1 or newer)",
         "VLAN (expect default only)",
         "AAA (base config only)",
+        LEFTOVER_LABEL,
     ]},
 }
 
@@ -1384,6 +1392,7 @@ def api_switches(pod_id):
         (pod_id,)
     ).fetchall()
     conn.close()
+    repairs = {r["role"]: r for r in _switch_repairs(pod_id)}
 
     results = {}
     for s in steps:
@@ -1415,7 +1424,9 @@ def api_switches(pod_id):
 
         # Detect top-level SSH/connection failure: single error string, not per-check results
         error_msg = ""
-        if (step.get("status") == "failed"
+        # 'skipped' too: that is how the pipeline records a soft-failed SSH error,
+        # and it used to show as one green check beside three empty ones.
+        if (step.get("status") in ("failed", "skipped")
                 and len(check_parts) == 1
                 and not check_parts[0].startswith(("PASS", "FAIL", "MODEL:"))):
             error_msg = check_parts[0]  # e.g. "SSH FAILED: timed out"
@@ -1428,6 +1439,9 @@ def api_switches(pod_id):
         _DONE = ("completed", "failed", "skipped")
         checks = []
         for i, label in enumerate(info["checks"]):
+            if (label == LEFTOVER_LABEL and not error_msg and step.get("status") in _DONE
+                    and i >= len(check_parts)):
+                continue        # result stored before this check existed
             if error_msg:
                 checks.append({"label": label, "status": "fail", "result": error_msg})
             elif step.get("status") in _DONE and i < len(check_parts):
@@ -1478,6 +1492,8 @@ def api_switches(pod_id):
             "total": len(checks),
             "step_status": step.get("status", "pending"),
             "note": note,
+            "repair": repairs.get(key),
+            "repairable": pod_id not in PROTECTED_PODS,
         })
 
     # Add connectivity_test as a separate card
@@ -1623,6 +1639,118 @@ def _ensure_pipeline_container(pod_id):
         os.unlink(tmp.name)
 
 
+# ── Switch repair (switch_repair.py) ──────────────────────────────────────────
+from switch_rules import PROTECTED_PODS, ROLES as SWITCH_ROLES  # noqa: E402
+import switch_repair  # noqa: E402
+
+
+def _switch_repairs(pod_id=None) -> list:
+    try:
+        return _hostdb.call("switch_repair_list", db_path=str(DB_PATH), pod_id=pod_id)
+    except _hostdb.HostDBError as e:
+        print(f"[switch-repair] could not read repairs: {e}", flush=True)
+        return []
+
+
+_SWITCH_WORK = (("phase_baseconfig", "a manual base config reset"), ("phase_switch_upgrade", "a software upgrade"),
+                ("run_switch_checks", "a switch re-check"), ("phase_connectivity_test", "a switch re-check"),
+                ("phase_route_verification", "a route check"),
+                ("evpn_fabric", "an EVPN fabric job"), ("sda_fabric", "an SDA fabric job"),
+                ("cloud_fabric", "a Cloud Fabric job"))
+
+
+def _switch_other_work(pod_id) -> str:
+    """What else is changing this POD's switches right now, from its containers."""
+    try:
+        ids = subprocess.run(["docker", "ps", "-q"], capture_output=True, text=True, timeout=15).stdout.split()
+        vpn = subprocess.run(["docker", "inspect", "-f", "{{.Id}}", f"vpn-{pod_id}"],
+                             capture_output=True, text=True, timeout=15).stdout.strip()
+        if not ids or not vpn:
+            return ""
+        out = subprocess.run(["docker", "inspect", "-f",
+                              "{{.Name}}\t{{.HostConfig.NetworkMode}}\t{{json .Config.Cmd}}"] + ids,
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in out.splitlines():
+        name, net, cmd = (line.split("\t") + ["", ""])[:3]
+        if net not in (f"container:{vpn}", f"container:vpn-{pod_id}") or name.startswith("/switch-"):
+            continue
+        for needle, what in _SWITCH_WORK:
+            if needle in cmd:
+                return what
+    return ""
+
+
+def _pipeline_running(pod_id) -> bool:
+    r = subprocess.run(["docker", "inspect", f"pipeline-{pod_id}", "--format", "{{.State.Status}}"],
+                       capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() == "running"
+
+
+_switch_repairs_coord = switch_repair.Coordinator(switch_repair.Deps(
+    DB_PATH, lambda pod, line: log(pod, line), pod_busy=_switch_other_work,
+    addons_running=lambda pod: _pipeline_running(pod) or pod in _FULL_INFLIGHT or pod in _DUO_INFLIGHT or pod in _DUO_SCC_INFLIGHT
+    or bool(_card_already_running(pod, "ise_steps"))))
+
+# Requests that would change the switches, or cut the VPN, under a running repair.
+_REPAIR_BLOCKS = ("/api/run-pod/", "/api/run-pod-full/", "/api/reset-pipeline/", "/api/switches/recheck/",
+                  "/api/routes/manual-retest/", "/api/baseconfig/", "/api/upgrade/switch/", "/api/fabric/",
+                  "/api/sda/", "/api/cloudfabric/", "/api/catc/discover/", "/api/vpn/connect/",
+                  "/api/vpn/disconnect/")
+
+
+@app.before_request
+def _guard_switch_repair():
+    if request.method != "POST" or not request.path.startswith(_REPAIR_BLOCKS):
+        return None
+    pod_id = (request.view_args or {}).get("pod_id", "")
+    names = [SWITCH_ROLES[r["role"]]["name"] for r in _switch_repairs(pod_id)
+             if r["state"] in ("requested", "active")] if pod_id else []
+    if not names:
+        return None
+    return jsonify({"status": "error", "message":
+                    f"{pod_id}: a repair of {', '.join(names)} is in progress. Wait for it to finish, "
+                    f"or cancel it on the Switches tab while it is still waiting."}), 409
+
+
+@app.route("/api/switch-repairs")
+def api_switch_repairs():
+    """Every repair over all PODs, who holds the console and who waits, and the history."""
+    return jsonify({"repairs": _switch_repairs(), "console": _switch_repairs_coord.console.snapshot(),
+                    "history": _hostdb.call("switch_repair_history", db_path=str(DB_PATH), limit=30)})
+
+
+@app.route("/api/switch-repair/start/<pod_id>/<role>", methods=["POST"])
+def api_switch_repair_start(pod_id, role):
+    """Repair now: erases the switch whatever its checks say. The page confirms first."""
+    if role not in SWITCH_ROLES:
+        return jsonify({"status": "error", "message": f"Unknown switch: {role}"}), 400
+    if pod_id in PROTECTED_PODS:
+        return jsonify({"status": "error", "message": f"{pod_id} is protected; its switches are never repaired here"}), 403
+    if _pipeline_running(pod_id):
+        return jsonify({"status": "error", "message": f"The pipeline is running on {pod_id}; "
+                        "it requests a repair by itself if a switch check fails"}), 409
+    other = _switch_other_work(pod_id)
+    if other:
+        return jsonify({"status": "error", "message": f"{other} is running on {pod_id}"}), 409
+    try:
+        filed = _hostdb.call("switch_repair_request", db_path=str(DB_PATH), pod_id=pod_id, manual=True,
+                             failures={role: {"kind": "manual", "reason": "Started by the proctor"}})
+    except _hostdb.HostDBError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+    if not filed:
+        return jsonify({"status": "error", "message": "This switch is already being repaired"}), 409
+    log(pod_id, f"[switch-repair/{role}] repair started by the proctor")
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/switch-repair/cancel/<pod_id>/<role>", methods=["POST"])
+def api_switch_repair_cancel(pod_id, role):
+    ok, msg = _switch_repairs_coord.cancel(pod_id, role)
+    return jsonify({"status": "ok" if ok else "error", "message": msg}), (200 if ok else 409)
+
+
 @app.route("/api/switches/recheck/<pod_id>", methods=["POST"])
 def api_switches_recheck(pod_id):
     """Re-run switch checks inside the POD's VPN namespace."""
@@ -1721,6 +1849,7 @@ def api_switches_recheck(pod_id):
                     conn3.execute("UPDATE pods SET notes='Switches OK', updated_at=datetime('now') WHERE pod_id=?", (pod_id,))
             conn3.commit()
             conn3.close()
+            _hostdb.call("switch_repair_settle", db_path=str(DB_PATH), pod_id=pod_id)
         except Exception as e:
             import traceback
             log(pod_id, f"Re-check error: {e}")
@@ -10358,7 +10487,8 @@ def api_vpn_connect(pod_id):
 
 SESSION_TABLES = ("pipeline_steps", "pipeline_logs", "scc_checklist",
                   "fabric_steps", "sda_steps", "duo_steps", "duo_scc_steps",
-                  "ise_steps", "preflight_results", "cloudfabric_steps", "cloudfabric_devices")
+                  "ise_steps", "preflight_results", "cloudfabric_steps", "cloudfabric_devices",
+                  "switch_repairs", "switch_repair_gate")
 # failure_events is deliberately excluded: it is append-only history and
 # outliving the run that produced it is the whole point of it.
 
@@ -10555,6 +10685,12 @@ def delete_pod(pod_id):
     """Delete a POD and all its data from the DB, stopping its Docker containers first."""
     import subprocess as _sp
     _steps, _errors = [], []
+
+    # Deleting removes this POD's containers. In the middle of an erase or reload
+    # that would leave a switch without a config, so this one refuses instead.
+    if _switch_repairs_coord.is_critical(pod_id):
+        return jsonify({"status": "error", "message":
+                        f"A switch of {pod_id} is being erased and reloaded. Delete it again in about 6 minutes."}), 409
 
     # Same hazard as Full Reset: a Duo card runs in this process and an ISE card
     # in its own container, and either will re-create this POD's step rows after
@@ -11411,6 +11547,17 @@ def _run_full_automation(pod_id: str, addons: list, skip_preflight: bool = False
     _log("full automation complete")
 
 
+_FULL_INFLIGHT = set()
+
+
+def _run_full_tracked(pod_id, addons, skip):
+    _FULL_INFLIGHT.add(pod_id)
+    try:
+        _run_full_automation(pod_id, addons, skip)
+    finally:
+        _FULL_INFLIGHT.discard(pod_id)
+
+
 @app.route("/api/run-pod-full/<pod_id>", methods=["POST"])
 def api_run_pod_full(pod_id):
     """Run the pipeline plus whichever optional cards were requested.
@@ -11473,7 +11620,7 @@ def api_run_pod_full(pod_id):
             return jsonify({"status": "error", "preflight": "blocked",
                             "message": _pf_msg}), 409
 
-    threading.Thread(target=_run_full_automation,
+    threading.Thread(target=_run_full_tracked,
                      args=(pod_id, addons, _skip), daemon=True).start()
     return jsonify({"status": "ok", "pod_id": pod_id, "addons": addons,
                     "overridden": _skip,
@@ -11489,8 +11636,11 @@ def run_all():
     import subprocess, os, tempfile
     from docker.generate import generate_compose, read_db
     pods = read_db(status_filter=("pending", "available", "running", "in_progress", ""))
+    repairing = {r["pod_id"] for r in _switch_repairs() if r["state"] in ("requested", "active")}
+    pods = [p for p in pods if p["pod_id"] not in repairing]
     if not pods:
-        return jsonify({"status": "error", "message": "No PODs found in DB"})
+        return jsonify({"status": "error", "message": "No PODs to run"
+                        + (f" (switch repair in progress: {', '.join(sorted(repairing))})" if repairing else "")})
     # Pre-check every POD first (in parallel — each can take ~30s over WinRM)
     # and start only the ones that pass; this endpoint used to start them all
     # unchecked. ?skip_preflight=1 starts everything, as before.
@@ -11510,6 +11660,7 @@ def run_all():
         pods = [p for p, ok, msg, df in checked if ok]
     results = [f"{pid} BLOCKED by pre-check"
                + (" (dashboard automation FAILED)" if df else "") for pid, df in blocked]
+    results += [f"{pid} skipped: switch repair in progress" for pid in sorted(repairing)]
     for p in pods:
         pod_id = p["pod_id"]
         compose = generate_compose(p)
@@ -11579,6 +11730,12 @@ def full_reset():
     PODs simply stayed on the dashboard with no indication why.
     """
     _steps, _errors = [], []
+
+    _busy = sorted({r["pod_id"] for r in _switch_repairs() if _switch_repairs_coord.is_critical(r["pod_id"])})
+    if _busy:
+        return jsonify({"status": "error", "message":
+                        f"Switches are being erased and reloaded on {', '.join(_busy)}. "
+                        f"Run Full Reset again in about 6 minutes."}), 409
 
     # ── 1. Card work first. A Duo card runs in THIS process and an ISE card in
     #       its own container; either one still running will happily write its
@@ -12222,6 +12379,7 @@ DASHBOARD_HTML = """
     <span style="font-size:11px;color:#667788;">Summary shows every POD's pipeline as dots &mdash; click a row for detail</span>
   </div>
 
+  <div id="switch-repairs" style="display:none;margin-bottom:10px;padding:10px 12px;border:1px solid #1a2d4a;border-radius:8px;background:#0a1628;"></div>
   <div id="pod-summary" style="display:none;"></div>
   <div id="pod-board" style="display:none;">
     <iframe id="pod-board-frame" src="about:blank" title="Proctor Board"
@@ -12709,6 +12867,7 @@ async function load() {
      // logs tab has its own 2s poller; kb tab is static
   }
   loadSccGlobalStatus();
+  loadSwitchRepairs();
   refreshResources();   // inline toolbar readout, main 5s cadence
 }
 
@@ -12752,7 +12911,100 @@ async function loadSccGlobalStatus() {
 }
 
 
+function repairOpen(r) { return r.state === 'requested' || r.state === 'active'; }
+const REPAIR_NAMES = { leaf1: 'Leaf 1', leaf2: 'Leaf 2', border_spine: 'Border Spine' };
+
+function repairAge(iso) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  return isNaN(s) ? '' : s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
+
+// One badge per POD: what is being repaired, or what needs a person.
+function repairBadge(p) {
+  const rows = p.switch_repairs || [];
+  const names = l => l.map(r => REPAIR_NAMES[r.role] || r.role).join(', ');
+  const tip = l => escHtml(l.map(r => (REPAIR_NAMES[r.role] || r.role) + ': ' + r.stage
+      + (r.detail ? ' - ' + r.detail : '') + (r.reason ? ' (' + r.reason + ')' : '')).join(' / '));
+  const open = rows.filter(repairOpen);
+  const bad = rows.filter(r => r.state === 'failed' || r.state === 'cancelled');
+  const offered = rows.filter(r => r.state === 'offered');
+  let out = '';
+  if (open.length) {
+    const queued = open.every(r => r.state === 'requested' || /^(Waiting|Queued)/.test(r.stage));
+    out += '<br><span class="badge running" title="' + tip(open) + '">' + (queued ? 'Repair queued: ' : 'Repairing ') + names(open) + '</span>';
+  }
+  if (bad.length) out += '<br><span class="badge fail" title="' + tip(bad) + '">Repair ' + (bad.some(r => r.state === 'failed') ? 'failed' : 'cancelled') + ': ' + names(bad) + '</span>';
+  if (offered.length) out += '<br><span class="badge warn" title="' + tip(offered) + '">Check failed: ' + names(offered) + '</span>';
+  return out;
+}
+
+// Under a switch card's title: reason, stage, running time and the buttons.
+function repairBlock(podId, sw) {
+  if (!(sw.host in REPAIR_NAMES) || !sw.repairable) return '';
+  const r = sw.repair;
+  const btn = (act, text) => '<button class="btn-reconnect repair-btn" data-act="' + act + '" data-pod="' + escHtml(podId)
+    + '" data-role="' + sw.host + '" style="font-size:10px;padding:2px 8px;">' + text + '</button>';
+  if (r && repairOpen(r)) {
+    const canCancel = r.state === 'requested' || /^(Waiting|Queued)/.test(r.stage);
+    return '<div style="margin-bottom:8px;padding:6px 8px;border:1px solid #02c8ff55;border-radius:4px;font-size:11px;color:#cdd6e0;">'
+      + '<div style="display:flex;gap:8px;align-items:center;"><b style="color:#02c8ff">' + escHtml(r.stage) + '</b><span style="color:#8899aa">'
+      + repairAge(r.stage_at) + '</span><span style="margin-left:auto">' + (canCancel ? btn('cancel', 'Cancel') : '') + '</span></div>'
+      + (r.reason ? '<div style="margin-top:3px;color:#8899aa">Why: ' + escHtml(r.reason) + '</div>' : '') + '</div>';
+  }
+  const color = !r ? '' : r.state === 'ok' ? '#00e68a' : r.state === 'offered' ? '#ffa502' : '#ff4757';
+  const text = !r ? '' : r.state === 'ok' ? 'Repaired: ' + r.detail
+    : r.state === 'offered' ? 'Not reset, because this POD was already READY: ' + r.reason
+    : 'Repair ' + r.state + ': ' + r.detail;
+  return '<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:11px;color:' + color + '"><span>' + escHtml(text)
+    + '</span><span style="margin-left:auto">' + btn('start', 'Repair now') + '</span></div>';
+}
+
+document.addEventListener('click', async ev => {
+  const b = ev.target.closest && ev.target.closest('.repair-btn');
+  if (!b) return;
+  const pod = b.dataset.pod, role = b.dataset.role, name = REPAIR_NAMES[role];
+  if (b.dataset.act === 'start' && !confirm('Repair ' + name + ' on ' + pod + '? This erases its whole config, loads the base config and '
+      + 'reloads it (about 7 minutes). Any work a student has done on this switch is lost.')) return;
+  b.disabled = true;
+  try {
+    const resp = await fetch('/api/switch-repair/' + b.dataset.act + '/' + pod + '/' + role, { method: 'POST' });
+    const j = await resp.json();
+    if (j.status !== 'ok') alert(j.message || 'The request failed');
+  } catch (e) { alert('The request failed: ' + e); }
+  await load();
+});
+
+// Every repair over all PODs. Hidden while there is nothing to show.
+let _repairHistoryOpen = false;
+async function loadSwitchRepairs() {
+  const box = document.getElementById('switch-repairs');
+  if (!box) return;
+  let d;
+  try { d = await (await fetch('/api/switch-repairs')).json(); } catch (e) { return; }
+  const open = d.repairs.filter(repairOpen);
+  if (!open.length && !d.history.length) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  const cell = t => '<td style="padding:4px 8px;font-size:12px;">' + t + '</td>';
+  const rows = open.map(r => '<tr>' + cell('<b>' + escHtml(r.pod_id) + '</b>') + cell(REPAIR_NAMES[r.role] || escHtml(r.role))
+    + cell('<span style="color:#02c8ff">' + escHtml(r.stage) + '</span>') + cell(repairAge(r.stage_at)) + cell(repairAge(r.requested_at))
+    + cell('<span style="color:#8899aa">' + escHtml(r.reason) + '</span>') + '</tr>').join('');
+  const hist = d.history.map(h => '<tr>' + cell(new Date(h.finished_at).toLocaleString()) + cell('<b>' + escHtml(h.pod_id) + '</b>')
+    + cell(REPAIR_NAMES[h.role] || escHtml(h.role)) + cell(escHtml(h.serial || '-'))
+    + cell('<span style="color:' + (h.result === 'ok' ? '#00e68a' : h.result === 'failed' ? '#ff4757' : '#ffa502') + '">' + escHtml(h.result) + '</span>')
+    + cell('<span style="color:#8899aa">' + escHtml(h.reason) + '</span>') + cell(escHtml(h.detail)) + '</tr>').join('');
+  const head = l => '<tr>' + l.map(t => '<th style="padding:4px 8px;font-size:11px;position:static;">' + t + '</th>').join('') + '</tr>';
+  box.innerHTML = '<div style="display:flex;gap:12px;align-items:center;font-size:13px;"><b>Switch repairs</b><span style="color:#8899aa">'
+    + (open.length ? open.length + ' in progress' : 'none in progress') + '. Console: '
+    + (d.console.length ? escHtml(d.console[0]) + (d.console.length > 1 ? ', then ' + escHtml(d.console.slice(1).join(', ')) : '') : 'free')
+    + '</span><button class="btn-reconnect" id="repair-hist-btn" style="margin-left:auto;">' + (_repairHistoryOpen ? 'Hide history' : 'History (' + d.history.length + ')') + '</button></div>'
+    + (rows ? '<table style="margin-top:6px;">' + head(['POD', 'Switch', 'Stage', 'In stage', 'Total', 'Why']) + rows + '</table>' : '')
+    + (_repairHistoryOpen && hist ? '<table style="margin-top:6px;">' + head(['Finished', 'POD', 'Switch', 'Serial', 'Result', 'Why', 'Detail']) + hist + '</table>' : '');
+  document.getElementById('repair-hist-btn').onclick = () => { _repairHistoryOpen = !_repairHistoryOpen; loadSwitchRepairs(); };
+}
+
 function isFullyReady(p) {
+  // An open or failed switch repair holds the POD back, as it does in the DB.
+  if ((p.switch_repairs || []).some(r => repairOpen(r) || r.state === 'failed' || r.state === 'cancelled')) return false;
   // All pipeline steps completed (not skipped) + sdwan online
   const phases = PIPELINE_ORDER;
   for (let i = 0; i < phases.length; i++) {
@@ -13513,7 +13765,7 @@ function renderTable(pods) {
       </td>
       <td><input type="text" value="${p.assigned_to||''}" placeholder="CCO ID" style="background:#0a1628;border:1px solid #1a2d4a;color:#e0e6ed;border-radius:4px;padding:3px 7px;width:100px;font-size:12px;" onchange="saveAssigned('${p.pod_id}', this.value)" /></td>
       <td style="font-size:11px;color:#667788">${p.session_id || ''}</td>
-      <td>${readyBadge}</td>
+      <td>${readyBadge}${repairBadge(p)}</td>
       <td style="text-align:center;white-space:nowrap"><span style="color:${vpnColor};font-size:18px;line-height:1" title="${p.vpn_detail || ''}">&#x25cf;</span>${preflightBadge(p)}</td>
       <td style="font-size:11px;color:#667788">${serial}</td>
       <td class="device-col" style="font-size:18px;line-height:1;color:${p.sdwan_online === 'yes' ? '#00e68a' : '#ff4757'}">&#x25cf;</td>
@@ -14463,6 +14715,7 @@ async function loadSwitches(podId) {
         (sw.step_status === 'skipped' ? '<span class="badge warn" style="margin-left:auto">WARN</span>' : '') +
         warnBadge + manualRebootBtn +
       '</div>' +
+      repairBlock(podId, sw) +
       // Print the reason the SERVER derived from the actual result. This line
       // used to hardcode "switch unreachable during pipeline" for any skipped
       // status, so a switch that answered every check and merely failed a
@@ -19470,6 +19723,7 @@ def api_image_status():
 
 
 if __name__ == "__main__":
+    _switch_repairs_coord.start()      # only the real server: importing this module must not repair anything
     threading.Thread(target=_startup_image_check, daemon=True,
                      name="startup-image-check").start()
     app.run(host="0.0.0.0", port=5050, debug=False, use_reloader=False)

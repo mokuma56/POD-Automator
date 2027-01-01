@@ -772,6 +772,21 @@ def switch_cmd(shell, cmd, timeout=5):
     return out.decode(errors="replace")
 
 
+def read_running_config(shell, timeout=30):
+    """`show running-config` read until its final `end` + prompt, or the timeout.
+    switch_cmd reads for a fixed time, which could cut a long config short."""
+    shell.send("show running-config\n")
+    out, deadline = "", time.time() + timeout
+    while time.time() < deadline:
+        if shell.recv_ready():
+            out += shell.recv(65535).decode(errors="replace")
+            if re.search(r"[\r\n]end\s*[\r\n]+[\w\-().]+#\s*$", out):
+                break
+        else:
+            time.sleep(0.2)
+    return out
+
+
 SWITCHES = {
     "verify_border_spine": {"ip": "198.18.128.24", "name": "Border Spine"},
     "verify_leaf1": {"ip": "198.18.128.22", "name": "Leaf 1"},
@@ -1414,6 +1429,12 @@ def run_switch_checks(step_name):
         extra_aaa = [l for l in aaa_lines if l not in ALLOWED_AAA]
         aaa_ok = len(extra_aaa) == 0
         parts.append(f"{'PASS' if aaa_ok else 'FAIL'}: AAA {'clean' if aaa_ok else f'extra: {extra_aaa[:3]}'}")
+
+    # Leftover config the checks above cannot see (hostname, NVE, dot1x, BGP, port
+    # config...). Keep it LAST: the dashboard maps parts to labels by position.
+    import switch_rules
+    parts.append(switch_rules.base_config_verdict(
+        switch_rules.STEP_TO_ROLE[step_name], read_running_config(shell)))
 
     client.close()
     result = " | ".join(parts)
