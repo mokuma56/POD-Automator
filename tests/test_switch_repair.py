@@ -476,7 +476,7 @@ class FakeDeps:
         self.turns, self.resets, self.calls, self.lines, self.outcomes = [], [], [], [], {}
         self.ssh, self.fixable, self.clock = set(), True, 0.0
         self.busy, self.addons, self.vpn, self.left = "", False, True, []
-        self.routes_ok = True
+        self.routes_ok, self.done = True, []
 
     def db(self, op, **kw):
         return self.dbh(op, **kw)
@@ -500,6 +500,9 @@ class FakeDeps:
 
     def vpn_up(self, pod):
         return self.vpn
+
+    def on_done(self, pod):
+        self.done.append(pod)
 
     def containers(self, prefix):
         return [n for n in self.left if n.startswith(prefix)]
@@ -837,3 +840,71 @@ def test_busy_guard_names_exist_in_the_code_that_runs():
     for needle in re.findall(r'\("(\w+)", "a', block):
         assert needle in rest, f"nothing in dashboard.py runs {needle}"
     assert "phase_switch_upgrade" in block
+
+
+# ── tags from the lab pre-check ───────────────────────────────────────────────
+
+def _tag(db, down, at=0, pod="POD-1"):
+    """down = {role: seconds ago it was first seen down}."""
+    import json
+    now = time.time()
+    conn = sqlite3.connect(db.path)
+    conn.execute("CREATE TABLE IF NOT EXISTS preflight_results (pod_id TEXT PRIMARY KEY, at REAL, switches_down TEXT)")
+    conn.execute("INSERT OR REPLACE INTO preflight_results VALUES (?,?,?)",
+                 (pod, now - at, json.dumps({r: now - s for r, s in down.items()})))
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("down,at,ready,filed", [
+    ({"leaf1": 600}, 5, False, ["leaf1"]),
+    ({"leaf1": 600, "leaf2": 60}, 5, False, ["leaf1"]),                       # leaf2 may still be booting
+    ({"leaf1": 600, "border_spine": 600}, 5, False, ["leaf1"]),               # the spine waits for its step
+    ({"leaf1": 600, "leaf2": 600, "border_spine": 600}, 5, False, []),        # looks like an outage
+    ({"leaf1": 600}, 3600, False, []),                                        # old evidence
+    ({"leaf1": 600}, 5, True, []),                                            # READY: a student may be on it
+    ({}, 5, False, [])])
+def test_what_a_run_repairs_from_the_precheck(db, down, at, ready, filed):
+    _tag(db, down, at)
+    assert db("switch_repair_from_precheck", pod_id="POD-1", was_ready=ready) == filed
+
+
+def test_precheck_tags_never_touch_pod_45_or_a_dashboard_without_prechecks(db):
+    assert db("switch_repair_from_precheck", pod_id="POD-1") == []
+    _tag(db, {"leaf1": 600}, pod="POD-45")
+    assert db("switch_repair_from_precheck", pod_id="POD-45") == []
+
+
+def test_tagged_leaf_is_repaired_while_the_pipeline_runs_and_the_spine_only_rechecked(db):
+    d = FakeDeps(db, {("POD-1", "leaf1"): DEAD})
+    d.addons = True                                        # the pipeline is running
+    d.function = lambda pod, call, timeout=0: (True, "FAIL: router not onboarded yet")
+    db("switch_repair_run_begin", pod_id="POD-1")
+    _tag(db, {"leaf1": 600})
+    db("switch_repair_from_precheck", pod_id="POD-1")
+    co = sr.Coordinator(d)
+    co.poll()
+    _join(co)
+    assert db.state() == {"leaf1": "ok"} and d.done == ["POD-1"]
+    conn = sqlite3.connect(db.path)
+    steps = {r[0] for r in conn.execute("SELECT step_name FROM pipeline_steps")}
+    conn.close()
+    assert "verify_leaf1" in steps and "connectivity_test" not in steps, "the pipeline has not reached that step yet"
+    # the pipeline's own spine check ran while the leaf was away; OSPF needs two more looks
+    looks = iter([SPINE_1, SPINE_1, SPINE_OK])
+    real = d.check_text
+    d.check_text = lambda pod, r: next(looks, SPINE_OK) if r == "border_spine" else real(pod, r)
+    db("switch_repair_request", pod_id="POD-1", failures={"border_spine": {"kind": "neighbors", "reason": "1"}})
+    co.poll()
+    _join(co)
+    assert db.state()["border_spine"] == "ok" and d.resets == [("POD-1", "leaf1")]
+
+
+def test_a_leaf_is_reset_once_per_run(db):
+    d = FakeDeps(db, {("POD-1", "leaf1"): LEAF_OK.replace("PASS: VLAN", "FAIL: VLAN extra")})
+    d.fixable = False
+    _go(db, d, {"POD-1": ["leaf1"]})
+    assert db.state() == {"leaf1": "failed"}
+    bad = {"leaf1": {"kind": "config", "reason": "x"}}
+    assert db("switch_repair_request", pod_id="POD-1", failures=bad) == []
+    assert db("switch_repair_request", pod_id="POD-1", failures=bad, manual=True) == ["leaf1"]

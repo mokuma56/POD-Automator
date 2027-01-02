@@ -359,6 +359,12 @@ def _migrate():
         conn.execute("ALTER TABLE preflight_results ADD COLUMN dash_fail TEXT DEFAULT ''")
     except Exception:
         pass
+    # switches_down = {role: when it was first seen down} as JSON. This is the tag for
+    # switch repair; db_ops.switch_repair_from_precheck reads it when a run starts.
+    try:
+        conn.execute("ALTER TABLE preflight_results ADD COLUMN switches_down TEXT DEFAULT ''")
+    except Exception:
+        pass
     # SCC reset checklist table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS scc_checklist (
@@ -830,6 +836,8 @@ def api_pods():
         # per POD, and never computed here -- a GET must not run a probe.
         p["preflight"] = _pf_all.get(p["pod_id"])
         p["switch_repairs"] = _repairs.get(p["pod_id"], [])
+        p["switch_tag"] = _switch_tag(p, p["preflight"])
+        p["preflight_running"] = p["pod_id"] in _PRECHECK_RUNNING
         try:
             steps = conn.execute(
                 "SELECT step_name, status, result FROM pipeline_steps WHERE pod_id = ?",
@@ -1339,13 +1347,21 @@ SWITCH_CHECKS = {
 # restart, so the badge fell back to a grey "?" on a perfectly healthy lab.
 
 
+def _json_dict(text) -> dict:
+    try:
+        d = json.loads(text or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
 def _preflight_load_all() -> dict:
     """Every stored preflight result, keyed by pod_id."""
     try:
         conn = _db()
         try:
             rows = conn.execute(
-                "SELECT pod_id, ok, at, message, phases, degraded, dash_fail "
+                "SELECT pod_id, ok, at, message, phases, degraded, dash_fail, switches_down "
                 "FROM preflight_results").fetchall()
         finally:
             conn.close()
@@ -1354,7 +1370,8 @@ def _preflight_load_all() -> dict:
                               "message": r["message"] or "",
                               "phases": [x for x in (r["phases"] or "").split(",") if x],
                               "degraded": bool(r["degraded"]),
-                              "dash_fail": r["dash_fail"] or ""}
+                              "dash_fail": r["dash_fail"] or "",
+                              "switches_down": _json_dict(r["switches_down"])}
                 for r in rows}
     except sqlite3.Error:
         return {}
@@ -1376,10 +1393,7 @@ def api_preflight(pod_id):
                                                    "message": "not checked yet"})
     data = request.get_json(silent=True) or {}
     phases = data.get("phases") or ["pipeline", "duo", "ise"]
-    _d = {}
-    ok, msg = _preflight_gate(pod_id, phases, detail=_d)
-    _preflight_remember(pod_id, ok, msg, phases, _d.get("degraded"),
-                        _d.get("dash_fail", ""))
+    ok, msg, _ = _precheck(pod_id, phases)
     return jsonify(_preflight_load(pod_id) or {"ok": bool(ok), "at": time.time(),
                                                "message": msg, "phases": phases})
 
@@ -1688,10 +1702,26 @@ def _pipeline_running(pod_id) -> bool:
     return r.stdout.strip() == "running"
 
 
+def _pod_active(pod_id) -> bool:
+    """A pipeline or a Duo / ISE card is running on this POD."""
+    return (_pipeline_running(pod_id) or pod_id in _FULL_INFLIGHT or pod_id in _DUO_INFLIGHT
+            or pod_id in _DUO_SCC_INFLIGHT or bool(_card_already_running(pod_id, "ise_steps")))
+
+
+def _pipeline_starting(pod_id) -> bool:
+    """Created in the last 3 minutes and waiting for its VPN. Starting a run can recreate the VPN
+    container, and that must not count as a new VPN: it would reset "down since" just before the
+    run reads it."""
+    from datetime import datetime
+    r = subprocess.run(["docker", "inspect", f"pipeline-{pod_id}", "--format", "{{.State.Status}} {{.Created}}"],
+                       capture_output=True, text=True, timeout=10)
+    state, created = (r.stdout.split() + ["", ""])[:2]
+    return state == "created" and time.time() - datetime.fromisoformat(created[:19] + "+00:00").timestamp() < 180
+
+
 _switch_repairs_coord = switch_repair.Coordinator(switch_repair.Deps(
     DB_PATH, lambda pod, line: log(pod, line), pod_busy=_switch_other_work,
-    addons_running=lambda pod: _pipeline_running(pod) or pod in _FULL_INFLIGHT or pod in _DUO_INFLIGHT or pod in _DUO_SCC_INFLIGHT
-    or bool(_card_already_running(pod, "ise_steps"))))
+    addons_running=_pod_active, on_done=lambda pod: _auto_precheck.again(pod)))
 
 # Requests that would change the switches, or cut the VPN, under a running repair.
 _REPAIR_BLOCKS = ("/api/run-pod/", "/api/run-pod-full/", "/api/reset-pipeline/", "/api/switches/recheck/",
@@ -2979,6 +3009,8 @@ def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
         detail["down_required"] = down_req
         detail["down_advisory"] = down_adv
         detail["degraded"] = bool(down_req or down_adv)
+        if "pipeline" in wanted:             # a card's own check does not probe the switches
+            detail["switches_down"] = [role for role, label in _SWITCH_PROBE.items() if results.get(label)]
 
     if down_adv:
         # Reported, never blocking: these back steps that soft-fail by design.
@@ -3036,7 +3068,89 @@ def _preflight_gate(pod_id, phases, log_fn=None, allow_override=False,
     return True, msg
 
 
-def _preflight_remember(pod_id, ok, msg, phases, degraded=False, dash_fail=""):
+_SWITCH_PROBE = {"leaf1": "leaf1", "leaf2": "leaf2", "border_spine": "border spine"}   # role -> probe label
+_PRECHECK_RUNNING = set()
+
+
+def _precheck(pod_id, phases, log_fn=None, allow_override=False, fresh=False):
+    """Run the gate and store the result. Returns (ok, message, detail).
+    fresh = the VPN just came up, so what was down before says nothing about now."""
+    d = {}
+    _PRECHECK_RUNNING.add(pod_id)
+    try:
+        ok, msg = _preflight_gate(pod_id, phases, log_fn, allow_override=allow_override, detail=d)
+        _preflight_remember(pod_id, ok, msg, phases, d.get("degraded"), d.get("dash_fail", ""),
+                            d.get("switches_down"), fresh)
+    finally:
+        _PRECHECK_RUNNING.discard(pod_id)
+    return ok, msg, d
+
+
+def _switch_tag(pod, pf) -> dict | None:
+    """Which switches the last pre-check found down, and what will happen to them."""
+    down = [r for r in _SWITCH_PROBE if r in (pf or {}).get("switches_down", {})]
+    if not down:
+        return None
+    names = ", ".join(SWITCH_ROLES[r]["name"] for r in down)
+    if pod["pod_id"] in PROTECTED_PODS:
+        text, auto = "This POD is never repaired automatically.", False
+    elif len(down) == len(_SWITCH_PROBE):
+        text, auto = ("No switch answers, which looks like a lab or VPN problem, so nothing is reset "
+                      "automatically."), False
+    elif (pod.get("status") or "") == "ready":
+        text, auto = ("This POD is READY and may be in use, so it is not reset automatically. "
+                      "Use Repair now on the Switches / Routes tab."), False
+    else:
+        text, auto = "Tagged: the next pipeline run repairs it.", True
+    return {"names": names, "count": len(down), "auto": auto, "text": text}
+
+
+def _healthy_vpns() -> dict | None:
+    """{pod_id: start time} of every VPN container whose tunnel works; None = docker gave no answer."""
+    from datetime import datetime
+    try:
+        names = subprocess.run(["docker", "ps", "--filter", "name=^vpn-POD-", "--format", "{{.Names}}"],
+                               capture_output=True, text=True, timeout=15)
+        if names.returncode != 0:
+            return None
+        if not names.stdout.split():
+            return {}
+        # A container removed since the line above makes inspect return 1, the others are still listed.
+        out = subprocess.run(["docker", "inspect", "-f",
+                              "{{.Name}} {{.State.StartedAt}} {{if .State.Health}}{{.State.Health.Status}}{{end}}"]
+                             + names.stdout.split(), capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    up = {}
+    for line in out.splitlines():
+        name, started, health = (line.split() + ["", "", ""])[:3]
+        if health == "healthy":
+            up[name.removeprefix("/vpn-")] = datetime.fromisoformat(started[:19] + "+00:00").timestamp()
+    return up
+
+
+def _auto_precheck_run(pod_id, fresh) -> bool:
+    """One automatic check. Retries log only when the answer changes."""
+    before, lines = _preflight_load(pod_id), []
+    ok, msg, d = _precheck(pod_id, ["pipeline", "duo", "ise"], lines.append, fresh=fresh)
+    if fresh or not before or before["message"] != str(msg)[:600]:
+        for line in lines:
+            log(pod_id, f"[auto pre-check] {line}")
+    return bool(ok) and "degraded" in d and not d["degraded"]
+
+
+def _preflight_last(pod_id):
+    pf = _preflight_load(pod_id)
+    return (pf["at"], bool(pf["ok"]) and not pf["degraded"]) if pf else None
+
+
+import auto_precheck  # noqa: E402
+_auto_precheck = auto_precheck.AutoPrecheck(
+    _healthy_vpns, _auto_precheck_run, _preflight_last,
+    running=lambda pod: _pod_active(pod) or _pipeline_starting(pod))
+
+
+def _preflight_remember(pod_id, ok, msg, phases, degraded=False, dash_fail="", switches_down=None, fresh=False):
     """Record a gate result so the badge shows real runs, not only UI checks.
 
     Never raises: a failure to record the outcome of a check must not fail the
@@ -3045,15 +3159,19 @@ def _preflight_remember(pod_id, ok, msg, phases, degraded=False, dash_fail=""):
     try:
         conn = _db()
         try:
+            row = conn.execute("SELECT switches_down FROM preflight_results WHERE pod_id=?", (pod_id,)).fetchone()
+            old = _json_dict(row["switches_down"]) if row and not fresh else {}
+            now = time.time()
+            tags = old if switches_down is None else {r: old.get(r, now) for r in switches_down}
             conn.execute(
                 "INSERT INTO preflight_results "
-                "(pod_id, ok, at, message, phases, degraded, dash_fail) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(pod_id) DO UPDATE SET "
+                "(pod_id, ok, at, message, phases, degraded, dash_fail, switches_down) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(pod_id) DO UPDATE SET "
                 "ok=excluded.ok, at=excluded.at, message=excluded.message, "
                 "phases=excluded.phases, degraded=excluded.degraded, "
-                "dash_fail=excluded.dash_fail",
-                (pod_id, 1 if ok else 0, time.time(), str(msg)[:600],
-                 ",".join(phases), 1 if degraded else 0, str(dash_fail or "")[:400]))
+                "dash_fail=excluded.dash_fail, switches_down=excluded.switches_down",
+                (pod_id, 1 if ok else 0, now, str(msg)[:600],
+                 ",".join(phases), 1 if degraded else 0, str(dash_fail or "")[:400], json.dumps(tags)))
             conn.commit()
         finally:
             conn.close()
@@ -3766,10 +3884,7 @@ def api_duo_run(pod_id):
     # Stop here rather than 25 minutes in. skip_preflight=1 overrides, for the
     # case where the operator knows the check is wrong.
     if not (request.args.get("skip_preflight") or data.get("skip_preflight")):
-        _pf_d = {}
-        _pf_ok, _pf_msg = _preflight_gate(pod_id, ["duo"], detail=_pf_d)
-        _preflight_remember(pod_id, _pf_ok, _pf_msg, ["duo"],
-                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+        _pf_ok, _pf_msg, _ = _precheck(pod_id, ["duo"])
         # (skip_preflight is handled by the enclosing `if`, which bypasses the
         #  gate entirely rather than overriding it.)
         if not _pf_ok:
@@ -4082,10 +4197,7 @@ def api_ise_run(pod_id):
 
     _dns_preflight(pod_id)
     if not (request.args.get("skip_preflight") or data.get("skip_preflight")):
-        _pf_d = {}
-        _pf_ok, _pf_msg = _preflight_gate(pod_id, ["ise"], detail=_pf_d)
-        _preflight_remember(pod_id, _pf_ok, _pf_msg, ["ise"],
-                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+        _pf_ok, _pf_msg, _ = _precheck(pod_id, ["ise"])
         # (skip_preflight is handled by the enclosing `if`, which bypasses the
         #  gate entirely rather than overriding it.)
         if not _pf_ok:
@@ -11103,10 +11215,7 @@ def run_pod(pod_id):
     # Pipeline-only runs used to skip the pre-check entirely; gate them like
     # run-pod-full so a POD without its dashboard automation is not started.
     if not request.args.get("skip_preflight"):
-        _pf_d = {}
-        _pf_ok, _pf_msg = _preflight_gate(pod_id, ["pipeline"], detail=_pf_d)
-        _preflight_remember(pod_id, _pf_ok, _pf_msg, ["pipeline"],
-                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+        _pf_ok, _pf_msg, _ = _precheck(pod_id, ["pipeline"])
         if not _pf_ok:
             return jsonify({"status": "error", "preflight": "blocked",
                             "message": _pf_msg}), 409
@@ -11434,11 +11543,7 @@ def _run_full_automation(pod_id: str, addons: list, skip_preflight: bool = False
     # Gate on exactly the phases this run was asked for: a pipeline-only run
     # must not be blocked because AD1 is down.
     _phases = ["pipeline"] + list(addons)
-    _pf_d = {}
-    _pf_ok, _pf_msg = _preflight_gate(pod_id, _phases, _log,
-                                      allow_override=skip_preflight,
-                                      detail=_pf_d)
-    _preflight_remember(pod_id, _pf_ok, _pf_msg, _phases, _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+    _pf_ok, _pf_msg, _ = _precheck(pod_id, _phases, _log, allow_override=skip_preflight)
     if not _pf_ok:
         # Should not normally be reached: the endpoint gates first so the
         # operator gets a 409 they can act on, rather than a POST that reports
@@ -11611,11 +11716,7 @@ def api_run_pod_full(pod_id):
     # operator can see and override instead of a "started" that quietly aborts.
     _skip = bool(data.get("skip_preflight") or request.args.get("skip_preflight"))
     if not _skip:
-        _pf_d = {}
-        _pf_ok, _pf_msg = _preflight_gate(pod_id, ["pipeline"] + addons,
-                                          detail=_pf_d)
-        _preflight_remember(pod_id, _pf_ok, _pf_msg, ["pipeline"] + addons,
-                            _pf_d.get("degraded"), _pf_d.get("dash_fail", ""))
+        _pf_ok, _pf_msg, _ = _precheck(pod_id, ["pipeline"] + addons)
         if not _pf_ok:
             return jsonify({"status": "error", "preflight": "blocked",
                             "message": _pf_msg}), 409
@@ -11649,10 +11750,7 @@ def run_all():
         from concurrent.futures import ThreadPoolExecutor
 
         def _chk(pod):
-            _d = {}
-            ok, msg = _preflight_gate(pod["pod_id"], ["pipeline"], detail=_d)
-            _preflight_remember(pod["pod_id"], ok, msg, ["pipeline"],
-                                _d.get("degraded"), _d.get("dash_fail", ""))
+            ok, msg, _d = _precheck(pod["pod_id"], ["pipeline"])
             return pod, ok, msg, _d.get("dash_fail", "")
         with ThreadPoolExecutor(max_workers=8) as ex:
             checked = list(ex.map(_chk, pods))
@@ -13008,13 +13106,18 @@ function isFullyReady(p) {
   // All pipeline steps completed (not skipped) + sdwan online
   const phases = PIPELINE_ORDER;
   for (let i = 0; i < phases.length; i++) {
-    if (p[phases[i]] !== 'completed') return false;
+    if (p[phases[i]] !== 'completed' && !skippedOnPurpose(p, phases[i])) return false;
   }
   return p.sdwan_online === 'yes';
 }
 
 function hasSkippedSteps(p) {
-  return PIPELINE_ORDER.some(k => p[k] === 'skipped');
+  return PIPELINE_ORDER.some(k => p[k] === 'skipped' && !skippedOnPurpose(p, k));
+}
+
+// A re-run of a finished POD skips its router steps because they are done. Not a warning.
+function skippedOnPurpose(p, k) {
+  return p[k] === 'skipped' && (p[k + '_result'] || '') === 'SD-WAN already online';
 }
 
 // ── Compact multi-POD summary ────────────────────────────────────────────────
@@ -13569,7 +13672,7 @@ function pipelinePhase(p) {
   for (let i = 0; i < phases.length; i++) {
     const v = p[phases[i]];
     if (v === 'completed') done++;
-    if (v === 'skipped')   { done++; skipped++; }
+    if (v === 'skipped')   { done++; if (!skippedOnPurpose(p, phases[i])) skipped++; }
     if (v === 'running') return { pct: Math.round(done / total * 100), text: (i+1) + '/' + total + ' running', state: 'running', skipped };
     if (v === 'failed')  return { pct: Math.round(done / total * 100), text: (i+1) + '/' + total + ' failed',  state: 'failed',  skipped };
   }
@@ -13620,8 +13723,11 @@ const PREFLIGHT_STALE_S = 15 * 60;
 
 function preflightBadge(p) {
   const pf = p.preflight;
+  if (p.preflight_running) {
+    return '<span title="The lab pre-check is running" style="font-size:9px;color:#02c8ff;border:1px solid #02c8ff55;border-radius:3px;padding:0 3px;margin-left:4px;">checking…</span>';
+  }
   if (!pf || pf.ok === null || pf.ok === undefined) {
-    return '<span class="pf-badge" data-pod="' + p.pod_id + '" title="Lab pre-checks have not run for this POD. Click to check now."'
+    return '<span class="pf-badge" data-pod="' + p.pod_id + '" title="Runs by itself when the VPN comes up. Click to check now."'
          + ' style="cursor:pointer;font-size:9px;color:#667788;border:1px solid #334455;border-radius:3px;padding:0 3px;margin-left:4px;">? not checked</span>';
   }
   const ageS = Math.max(0, Math.round(Date.now() / 1000 - (pf.at || 0)));
@@ -13650,8 +13756,10 @@ function preflightBadge(p) {
          + 'border:1px solid #ff4757;border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap;">'
          + '✕ DASHBOARD AUTOMATION FAILED</span>';
   }
-  const down = pf.degraded ? 'some hosts down' : '';
+  const tag = p.switch_tag;
   const label = !pf.ok      ? '✕ failed'
+              : tag         ? '⚠ ' + (tag.count > 1 ? tag.count + ' switches' : tag.names) + ' down'
+                              + (tag.auto ? ' · repair tagged' : '') + (stale ? ' · ' + ageTxt : '')
               : pf.degraded ? '⚠ passed, degraded' + (stale ? ' · ' + ageTxt : '')
               : stale       ? '✓ passed · ' + ageTxt
                             : '✓ passed';
@@ -13664,7 +13772,8 @@ function preflightBadge(p) {
                             : 'Lab pre-checks passed')
             + ' (' + what + ') ' + ageTxt + ' ago'
             + (stale && pf.ok ? ' — old enough that the lab may have changed since' : '')
-            + ' · ' + (pf.message || '') + ' · Click to re-check now.';
+            + ' · ' + (pf.message || '') + (tag ? ' · ' + tag.names + ' down. ' + tag.text : '')
+            + ' · Click to re-check now.';
   return '<span class="pf-badge" data-pod="' + p.pod_id + '" title="' + escHtml(tip) + '"'
        + ' style="cursor:pointer;font-size:9px;color:' + color + ';border:1px solid ' + border
        + ';border-radius:3px;padding:0 3px;margin-left:4px;white-space:nowrap;">' + label + '</span>';
@@ -19723,6 +19832,7 @@ def api_image_status():
 
 
 if __name__ == "__main__":
+    _auto_precheck.start()
     _switch_repairs_coord.start()      # only the real server: importing this module must not repair anything
     threading.Thread(target=_startup_image_check, daemon=True,
                      name="startup-image-check").start()

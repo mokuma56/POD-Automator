@@ -107,9 +107,10 @@ class FifoLock:
 class Deps:
     """Docker, DB and clock. Tests replace this."""
 
-    def __init__(self, db_path, log, pod_busy=lambda pod: "", addons_running=lambda pod: False):
+    def __init__(self, db_path, log, pod_busy=lambda pod: "", addons_running=lambda pod: False,
+                 on_done=lambda pod: None):
         self.db_path, self.log = str(db_path), log
-        self.pod_busy, self.addons_running = pod_busy, addons_running
+        self.pod_busy, self.addons_running, self.on_done = pod_busy, addons_running, on_done
 
     def db(self, op, **kw):
         import hostdb
@@ -362,6 +363,7 @@ class Coordinator:
             with self._mx:
                 self._pods.pop(pod, None)
             self.d.db("switch_repair_settle", pod_id=pod)
+            self.d.on_done(pod)
 
     # -- helpers --
 
@@ -456,7 +458,8 @@ class Coordinator:
         spine_reset = False
         if "border_spine" in todo and self._open(pod, "border_spine"):
             kind = todo["border_spine"]
-            if leaves and not rows["border_spine"]["manual"]:
+            # A leaf repaired just before (a pre-check repair) also needs minutes to come back in OSPF.
+            if (leaves or kind["kind"] == "neighbors") and not rows["border_spine"]["manual"]:
                 kind = self._recheck_spine(pod)
             bad_leaf = [ROLES[r]["name"] for r in LEAVES
                         if results.get(r) or (r not in todo and classify(checks[r][1])["kind"] == "unreachable")]
@@ -469,7 +472,9 @@ class Coordinator:
                 was_reset.add("border_spine")
                 results["border_spine"] = self._repair(pod, "border_spine", kind)
 
-        self._finish(pod, results, spine_reset, was_reset)
+        # Filed from the pre-check, so the pipeline still has its own route and connectivity steps to do.
+        early = all(r["kind"] == "precheck" for r in rows.values()) and self.d.addons_running(pod)
+        self._finish(pod, results, spine_reset, was_reset, early)
 
     def _stage_quiet(self, pod, role, stage):
         try:
@@ -581,7 +586,7 @@ class Coordinator:
 
     # -- after the resets --
 
-    def _finish(self, pod, results, spine_reset, was_reset):
+    def _finish(self, pod, results, spine_reset, was_reset, early=False):
         waiting = [r for r, err in results.items() if not err]
         for role, err in results.items():
             if err and err != "cancelled":
@@ -608,7 +613,9 @@ class Coordinator:
                     self._store_step(pod, f"verify_{role}", ok, text)
             ok, text = self.d.function(pod, "phase_connectivity_test()", timeout=150)
             # always returns True, so the verdict is in its text
-            self._store_step(pod, "connectivity_test", ok and "FAIL" not in text, text)
+            ok = ok and "FAIL" not in text
+            if ok or not early:
+                self._store_step(pod, "connectivity_test", ok, text)
         if spine_reset and "border_spine" in waiting:
             self._stage_quiet(pod, "border_spine", "Checking routes")
         self._routes(pod, spine_reset)

@@ -105,6 +105,7 @@ No LOCKED function changes. Tests: leftover config found / clean switch not flag
 | Pipeline with Leaf 1 management port and uplink shut, Leaf 2 with VLAN 999 + nve1 | One request filed. Leaves reset in parallel, spine passed on re-check without a reset, POD held, then READY. Request to READY: 12 min |
 | Leaf 2 SSH blocked by an access list, Repair now | Erase passed (serial checked, reloading after one 40 s turn), but this job then FAILED at the first-boot setup dialog, not handled yet. Fixed; the next row is the second half. Erase to repaired has not run as ONE job on the final code |
 | Leaf 2 blank, waiting at the first-boot setup dialog, Repair now | Left the dialog and restored SSH in one 55 s console turn, reset, all checks pass. 10 min in all |
+| Pre-check tag: Leaf 1 cut off, VPN reconnected, run started after 5 min | The check started by itself and tagged Leaf 1 one minute after the VPN. Repair requested 5 s into the run; the run's own leaf and spine checks failed meanwhile, the spine was filed during the leaf repair and passed without a reset; HQ router not reloaded. Run to READY: 11 min. The router steps were skipped (already in SD-WAN), so a leaf repair beside real router onboarding has not been seen yet |
 
 Found and fixed by these tests:
 1. **The gateway closes the session the second time it is sent a line containing a lowercase `x`.** Not random drops.

@@ -283,6 +283,13 @@ try:
 except hostdb.HostDBError as _e:
     print(f"  Warning: switch repair state unavailable: {_e}")
     _was_ready = True        # unknown = treat as in use: offer a repair, never start one
+try:
+    _early = hostdb.call("switch_repair_from_precheck", db_path=DB_PATH, pod_id=pod_id, was_ready=_was_ready)
+    if _early:
+        live_log(f"[switch-repair] {', '.join(_early)}: down since the pre-check; repair requested now, "
+                 "alongside the router steps")
+except hostdb.HostDBError as _e:
+    print(f"  Warning: pre-check tags unavailable: {_e}")
 
 
 def _note_switch_result(step_name, result):
@@ -313,8 +320,12 @@ def _request_switch_repairs():
         return
     names = ", ".join(switch_rules.ROLES[r]["name"] for r in _switch_failures)
     try:
-        hostdb.call("switch_repair_request", db_path=DB_PATH, pod_id=pod_id,
-                    failures=_switch_failures, was_ready=_was_ready)
+        filed = hostdb.call("switch_repair_request", db_path=DB_PATH, pod_id=pod_id,
+                            failures=_switch_failures, was_ready=_was_ready)
+        names = ", ".join(switch_rules.ROLES[r]["name"] for r in filed)
+        if not filed:
+            live_log("[switch-repair] every failed switch already has a repair in this run")
+            return
         live_log(f"[switch-repair] {names}: " + (
             "failed on a POD that was already READY; not reset. Use Repair now on the Switches tab."
             if _was_ready else "repair requested; the pipeline continues"))

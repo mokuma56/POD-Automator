@@ -148,6 +148,11 @@ fails. Design and evidence: `docs/plans/PLAN_SWITCH_CONSOLE_REMEDIATION.md`.
 - **One console session at a time over ALL PODs** (`FifoLock`). The gateway has put one POD's session on another POD's
   switch. Nothing is typed into config until the serial matches `switch_serials` (by dCloud device ID), or, with no record,
   the switch sees this POD's own switches by MAC. Hostnames are the same in every POD and prove nothing.
+- **Pre-check tags.** `auto_precheck.py` runs the lab pre-check when a POD's VPN turns healthy and repeats it every 2 min
+  (25 min at most) while anything is down. Dead switches are stored with "down since" in `preflight_results.switches_down`.
+  At the start of a run `db_ops.switch_repair_from_precheck` files repairs for leaves down 5 min or more, beside the router
+  steps. Not for a Border Spine (its reset would make `route_verification` reload the HQ router), READY PODs, POD-45 or
+  when no switch answers. Use `_precheck()` to run the gate; it also stores the result.
 - **Never type a lowercase `x` on the dCloud console.** The gateway closes the session at the second line that has one
   (any word). Use `EXEC`, wildcards, `end`. Looks like a random drop; it is not.
 - First boot on 17.12 insists on an enable secret: `leave_setup` types `SETUP_SECRET`, then `0` (leave without saving).

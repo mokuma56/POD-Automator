@@ -612,7 +612,10 @@ def switch_repair_request(conn, pod_id: str, failures: dict, was_ready: bool = F
     if not conn.execute("SELECT 1 FROM pods WHERE pod_id=?", (pod_id,)).fetchone():
         raise ValueError(f"{pod_id} does not exist")
     state = "offered" if was_ready and not manual else "requested"
-    open_ = {r["role"] for r in _repair_rows(conn, pod_id) if r["state"] in _REPAIR_OPEN}
+    rows = _repair_rows(conn, pod_id)
+    open_ = {r["role"] for r in rows if r["state"] in _REPAIR_OPEN}
+    if not manual:          # one reset per switch and run: run_begin cleared the last run's rows
+        open_ |= {r["role"] for r in rows if r["state"] == "failed" and r["attempts"]}
     filed = []
     for role, f in failures.items():
         if role not in _REPAIR_NAMES:
@@ -630,6 +633,32 @@ def switch_repair_request(conn, pod_id: str, failures: dict, was_ready: bool = F
     if filed and state == "requested":
         _repair_settle(conn, pod_id)
     return filed
+
+
+PRECHECK_MAX_AGE, PRECHECK_MIN_DOWN = 15 * 60, 5 * 60
+
+
+@op
+def switch_repair_from_precheck(conn, pod_id: str, was_ready: bool = False) -> list:
+    """A run starts: file repairs for the leaves its pre-check found dead, so they are fixed
+    while the router steps run. Everything else waits for the switch checks later in the run:
+    a Border Spine (its reset takes routes away, and route_verification then reloads the HQ
+    router), and a leaf first seen down under 5 minutes ago (it may still be booting)."""
+    import json
+    import time
+    from switch_rules import LEAVES, PROTECTED_PODS, ROLES
+    if was_ready or pod_id in PROTECTED_PODS:
+        return []
+    try:
+        row = conn.execute("SELECT at, switches_down FROM preflight_results WHERE pod_id=?", (pod_id,)).fetchone()
+    except sqlite3.OperationalError:          # no pre-check has ever run on this dashboard
+        return []
+    down, now = json.loads(row[1] or "{}") if row else {}, time.time()
+    if not down or len(down) == len(ROLES) or now - (row[0] or 0) > PRECHECK_MAX_AGE:
+        return []
+    return switch_repair_request(conn, pod_id, {
+        r: {"kind": "precheck", "reason": "Did not answer in the lab pre-check"}
+        for r in LEAVES if r in down and now - down[r] >= PRECHECK_MIN_DOWN})
 
 
 @op
